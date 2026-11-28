@@ -118,13 +118,35 @@ describe("UpstreamModelManagerSheet direct add flow", () => {
     api.cancelGatewayModelProbe.mockResolvedValue(true);
   });
 
-  it("discovers models without probing or adding one", async () => {
+  it("loads candidates once on a cold open and reuses the same account's cached directory on reopen", async () => {
     renderSheet();
     const row = await screen.findByTestId("upstream-model-vendor/model-latest");
     expect(within(row).getByRole("button", { name: "探测并添加" })).toBeInTheDocument();
+    await userEvent.click(screen.getByRole("button", { name: "返回首页" }));
+    await userEvent.click(screen.getByRole("button", { name: "重新打开" }));
+    await screen.findByTestId("upstream-model-vendor/model-latest");
     expect(api.gatewayModelProbe).toHaveBeenCalledTimes(1);
+    expect(api.gatewayModelProbe).toHaveBeenCalledWith(expect.objectContaining({selectedModelIds:[], costConsent:false}));
     expect(api.manageNativeModelCatalog).toHaveBeenCalledWith(expect.objectContaining({ operation: "state" }));
     expect(api.manageNativeModelCatalog).not.toHaveBeenCalledWith(expect.objectContaining({ operation: "add" }));
+  });
+
+  it.skipIf(!import.meta.env.VITE_PAIR_UI_STATE)("shows both independently persisted single-model additions after reopen", async () => {
+    const state = JSON.parse(import.meta.env.VITE_PAIR_UI_STATE);
+    api.manageNativeModelCatalog.mockResolvedValue({ ...ready, ...state.codex });
+    api.gatewayModelProbe.mockResolvedValue({
+      ...listing, models: [{ id: "gemini-4-neon", ownedBy: "fixture", selectable: true }],
+    });
+    api.manageClaudeModels.mockResolvedValue(state.claude);
+    const user = userEvent.setup();
+    renderSheet(true);
+    const codex = await screen.findByTestId("upstream-model-configured-only-gemini-4-neon");
+    expect(within(codex).getByText("已添加到 Codex")).toBeVisible();
+    expect(within(codex).queryByRole("button", { name: "探测并添加" })).toBeNull();
+    await user.click(screen.getByRole("button", { name: "Claude Code" }));
+    const claude = await screen.findByTestId("claude-model-glm-5.3-flash");
+    expect(within(claude).getByText("已写入配置")).toBeVisible();
+    expect(within(claude).queryByRole("button", { name: "探测并添加" })).toBeNull();
   });
 
   it("keeps local model membership when the upstream directory rejects", async () => {
@@ -142,21 +164,59 @@ describe("UpstreamModelManagerSheet direct add flow", () => {
     const view = { ready: true, binding: "fixture", configured: [] as string[], native: ["claude-haiku-5-5", model], directory: ["claude-haiku-5-5", model, "gateway/other"] };
     api.manageClaudeModels.mockImplementation(async op => op === "default" ? { ...view, configured: [model, "claude-haiku-5-5"] } : view);
     renderSheet(true);
-    await screen.findByTestId("upstream-model-vendor/model-latest");
+    await waitFor(() => expect(api.manageNativeModelCatalog).toHaveBeenCalledTimes(1));
     expect(api.manageClaudeModels).not.toHaveBeenCalled();
     await user.click(screen.getByRole("button", { name: "Claude Code" }));
     const row = await screen.findByTestId("claude-model-" + model);
-    expect(within(row).getByText("已添加到 Claude Code")).toBeVisible();
+    expect(within(row).getByText("网关目录默认项")).toBeVisible();
     expect(within(row).queryByRole("button", {name:"探测并添加"})).toBeNull();
     expect(within(screen.getByTestId("claude-model-gateway/other")).getByRole("button", {name:"探测并添加"})).toBeVisible();
-    const pin = await screen.findAllByRole("button", { name: "设为默认" });
+    const pin = await screen.findAllByRole("button", { name: "设为配置首选" });
     await user.click(pin.find(button => button.closest("li")?.textContent?.includes(model))!);
     expect(api.manageClaudeModels).toHaveBeenCalledWith("default", model, "fixture");
+    expect(await within(row).findByText("配置首选")).toBeVisible();
+    expect(within(row).getByText("已写入配置")).toBeVisible();
     await user.click(screen.getByRole("button", { name: "Codex" }));
     await user.click(screen.getByRole("button", { name: "Claude Code" }));
-    expect(api.manageClaudeModels.mock.calls.map(c => c[0])).toEqual(["state", "refresh", "default"]);
+    expect(api.manageClaudeModels.mock.calls.map(c => c[0])).toEqual(["state", "default"]);
     expect(api.manageNativeModelCatalog.mock.calls.every(([r]) => r.operation === "state")).toBe(true);
     expect(api.gatewayModelProbe).toHaveBeenCalledTimes(1);
+  });
+
+  it("fetches an uncached Claude directory once and leaves candidates unselected", async () => {
+    const user = userEvent.setup();
+    const base = {ready:true, binding:"bound", configured:["claude-opus-5-5"], native:[]};
+    api.manageClaudeModels.mockImplementation(async op => op === "state"
+      ? {...base, directory:[], directoryLoaded:false}
+      : {...base, directory:["gemini-4-neon","glm-5.3-flash"], directoryLoaded:true});
+    renderSheet(true);
+    await screen.findByTestId("upstream-model-vendor/model-latest");
+    await user.click(screen.getByRole("button", {name:"Claude Code"}));
+    for (const id of ["gemini-4-neon","glm-5.3-flash"]) {
+      const row = await screen.findByTestId("claude-model-" + id);
+      expect(within(row).getByText("候选模型 · 尚未添加")).toBeVisible();
+      expect(within(row).getByRole("button",{name:"探测并添加"})).toBeEnabled();
+    }
+    await user.click(screen.getByRole("button", {name:"Codex"}));
+    await user.click(screen.getByRole("button", {name:"Claude Code"}));
+    expect(api.manageClaudeModels.mock.calls.map(c => c[0])).toEqual(["state","refresh"]);
+    expect(api.manageClaudeModels).toHaveBeenCalledWith("refresh", undefined, "bound");
+    expect(api.testClaudeModel).not.toHaveBeenCalled();
+  });
+
+  it("rechecks a saved third-party model's effort without re-adding or changing the default", async () => {
+    const user = userEvent.setup();
+    const id = "kimi-k2.5";
+    const configured = ["claude-opus-5-5", id];
+    api.manageClaudeModels.mockImplementation(async op => ({ready:true,binding:"fixture",configured,
+      directory:configured,effortCaps:{[id]:op === "effort" ? "medium" : null}}));
+    renderSheet(true);
+    await user.click(await screen.findByRole("button",{name:"Claude Code"}));
+    const row = await screen.findByTestId("claude-model-" + id);
+    await user.click(within(row).getByRole("button",{name:"检测思考档位"}));
+    expect(await within(row).findByText(/思考强度最高 medium/)).toBeVisible();
+    expect(api.manageClaudeModels.mock.calls.map(c => c[0])).toEqual(["state","effort"]);
+    expect(within(screen.getByTestId("claude-model-claude-opus-5-5")).queryByRole("button",{name:"检测思考档位"})).toBeNull();
   });
 
   it("shows a newly added Claude model on reopen without probing it twice", async () => {
@@ -172,12 +232,12 @@ describe("UpstreamModelManagerSheet direct add flow", () => {
     await user.click(await screen.findByRole("button", { name: "Claude Code" }));
     const row = await screen.findByTestId("claude-model-" + model);
     await user.click(await within(row).findByRole("button", { name: "探测并添加" }));
-    expect(await within(row).findByText("已添加到 Claude Code")).toBeVisible();
+    expect(await within(row).findByText("已写入配置")).toBeVisible();
     first.unmount();
     renderSheet(true);
     await user.click(await screen.findByRole("button", { name: "Claude Code" }));
     const reopened = await screen.findByTestId("claude-model-" + model);
-    expect(within(reopened).getByText("已添加到 Claude Code")).toBeVisible();
+    expect(within(reopened).getByText("已写入配置")).toBeVisible();
     expect(within(reopened).queryByRole("button", { name: "探测并添加" })).toBeNull();
     expect(api.manageClaudeModels.mock.calls.filter(([op]) => op === "add")).toEqual([["add", model, "fixture", expect.any(Function)]]);
     expect(api.manageNativeModelCatalog.mock.calls.every(([req]) => req.operation === "state")).toBe(true);
@@ -185,7 +245,7 @@ describe("UpstreamModelManagerSheet direct add flow", () => {
 
   it("shows the actual Claude probe and save phases, and retries the failed row", async () => {
     const user = userEvent.setup();
-    const model = "gemini-4-neon";
+    const model = "claude-sonnet-5-5";
     const view = {ready:true, binding:"fixture", configured:["native"], directory:["native", model]};
     let fail!: (error: Error) => void;
     let done!: (result: typeof view) => void;
@@ -208,26 +268,76 @@ describe("UpstreamModelManagerSheet direct add flow", () => {
     act(() => progress("saving"));
     expect(within(row).getByRole("button",{name:"正在保存…"})).toBeDisabled();
     await act(async () => done({...view, configured:["native",model]}));
-    expect(within(row).getByText("已添加到 Claude Code")).toBeVisible();
+    expect(within(row).getByText("已写入配置 · 网关探测通过")).toBeVisible();
     act(() => progress("saving")); // Late IPC delivery after the command completed.
-    expect(within(row).getByText("已添加到 Claude Code")).toBeVisible();
+    expect(within(row).getByText("已写入配置 · 网关探测通过")).toBeVisible();
     expect(within(row).queryByText(/HTTP 429/)).toBeNull();
     expect(within(row).queryByRole("button",{name:"探测并添加"})).toBeNull();
     expect(api.manageNativeModelCatalog.mock.calls.every(([r]) => r.operation === "state")).toBe(true);
   });
 
+  it("does not offer Desktop add or default for Gemini, including a previously saved entry", async () => {
+    const user = userEvent.setup();
+    const gemini = "gemini-4-neon";
+    const native = "claude-sonnet-5-5";
+    const view = { ready:true, binding:"fixture", configured:[native], directory:[native,gemini],
+      desktopUnsupported:[gemini] };
+    api.manageClaudeModels.mockResolvedValue(view);
+    const first = renderSheet(true);
+    await user.click(await screen.findByRole("button", { name:"Claude Code" }));
+    const row = await screen.findByTestId("claude-model-"+gemini);
+    expect(within(row).getByText("当前桌面版本不可选")).toBeVisible();
+    expect(within(row).getAllByRole("button").map(button => button.textContent)).toEqual(["仅测网关"]);
+    expect(within(screen.getByTestId("claude-model-"+native)).getByText("配置首选")).toBeVisible();
+    first.unmount();
+
+    api.manageClaudeModels.mockResolvedValue({...view, configured:[gemini,native,"@alias/coding-heavy"]});
+    renderSheet(true);
+    await user.click(await screen.findByRole("button", { name:"Claude Code" }));
+    const saved = await screen.findByTestId("claude-model-"+gemini);
+    expect(within(saved).getByText("已写入配置 · 当前桌面版本不可选")).toBeVisible();
+    expect(screen.queryByText("配置首选")).toBeNull();
+    expect(within(screen.getByTestId("claude-model-@alias/coding-heavy")).getByText("已写入配置")).toBeVisible();
+    expect(within(screen.getByTestId("claude-model-"+native)).getByRole("button", {name:"设为配置首选"})).toBeVisible();
+    const probe = within(saved).getByRole("button", {name:"仅测网关"});
+    api.testClaudeModel.mockResolvedValueOnce({ready:true,probeError:null}).mockRejectedValueOnce(new Error("HTTP 403"));
+    await user.click(probe);
+    expect(await within(saved).findByText("已写入配置 · 网关探测通过 · 当前桌面版本不可选")).toBeVisible();
+    await user.click(probe);
+    expect(await within(saved).findByText("已写入配置 · 当前桌面版本不可选 · HTTP 403")).toBeVisible();
+    expect(api.testClaudeModel.mock.calls).toEqual([[gemini,"fixture"],[gemini,"fixture"]]);
+    expect(api.manageClaudeModels.mock.calls.every(([op]) => op === "state" || op === "refresh")).toBe(true);
+  });
+
+  it("repairs an older raw Gemini entry only after a click and preserves the preferred model", async () => {
+    const user = userEvent.setup();
+    const model = "gemini-4-neon";
+    const native = "claude-opus-5-5";
+    const view = {ready:true, binding:"fixture", configured:[native, model], directory:[native, model]};
+    api.manageClaudeModels.mockImplementation(async op => op === "add" ? view : {...view, needsPickerRepair:[model]});
+    renderSheet(true);
+    await user.click(await screen.findByRole("button", {name:"Claude Code"}));
+    const row = await screen.findByTestId("claude-model-"+model);
+    expect(api.manageClaudeModels.mock.calls.every(([op]) => ["state","refresh"].includes(op))).toBe(true);
+    await user.click(within(row).getByRole("button",{name:"更新菜单项"}));
+    expect(await within(row).findByRole("button",{name:"设为配置首选"})).toBeVisible();
+    expect(within(screen.getByTestId("claude-model-"+native)).getByText("配置首选")).toBeVisible();
+  });
+
   it("asks before testing the Claude directory and never writes during a bulk test", async () => {
     const user = userEvent.setup();
-    api.manageClaudeModels.mockResolvedValue({ready:true,binding:"fixture",configured:[],directory:["one","two"]});
+    api.manageClaudeModels.mockResolvedValue({ready:true,binding:"fixture",configured:[],directory:["gemini-4-neon","two"],desktopUnsupported:["gemini-4-neon"]});
     api.testClaudeModel.mockResolvedValueOnce({ready:true,probeError:null}).mockResolvedValueOnce({ready:true,probeError:"HTTP 403"});
     renderSheet(true);
     await user.click(await screen.findByRole("button",{name:"Claude Code"}));
     await screen.findByTestId("claude-model-two");
-    await user.click(screen.getByRole("button",{name:"测所有模型可用性"}));
+    await user.click(screen.getByRole("button",{name:"批量测试网关"}));
     expect(api.testClaudeModel).not.toHaveBeenCalled();
     await user.click(within(screen.getByRole("alertdialog")).getByRole("button",{name:"开始测试"}));
     expect(await within(screen.getByTestId("claude-model-two")).findByText("HTTP 403")).toBeVisible();
-    expect(api.testClaudeModel.mock.calls).toEqual([["one","fixture"],["two","fixture"]]);
+    expect(await within(screen.getByTestId("claude-model-gemini-4-neon")).findByText("网关探测通过 · 当前桌面版本不可选")).toBeVisible();
+    expect(screen.getByText("网关测试完成，1 个通过，1 个失败。")).toBeVisible();
+    expect(api.testClaudeModel.mock.calls).toEqual([["gemini-4-neon","fixture"],["two","fixture"]]);
     expect(api.manageClaudeModels.mock.calls.every(([op]) => ["state","refresh"].includes(op))).toBe(true);
   });
 
@@ -256,7 +366,7 @@ describe("UpstreamModelManagerSheet direct add flow", () => {
       modelId: "vendor/model-latest",
       connectivityProofId: "proof-single-click",
     })));
-    expect(api.manageNativeModelCatalog.mock.invocationCallOrder[1])
+    expect(api.manageNativeModelCatalog.mock.invocationCallOrder[api.manageNativeModelCatalog.mock.calls.findIndex(([r]) => r.operation === "prepare")])
       .toBeLessThan(api.gatewayModelProbe.mock.invocationCallOrder[1]!);
     expect(api.gatewayModelProbe.mock.calls[1]?.[0]).toMatchObject({
       reasoningModelId: "vendor/model-latest",
@@ -292,7 +402,7 @@ describe("UpstreamModelManagerSheet direct add flow", () => {
       .mockResolvedValueOnce(passedProbe(undefined, opus.id));
     renderSheet();
 
-    await user.click(await screen.findByRole("button", { name: "探测并添加" }));
+  await user.click(await screen.findByRole("button", { name: "探测并添加" }));
 
     await waitFor(() => expect(api.gatewayModelProbe).toHaveBeenCalledTimes(2));
     expect(api.gatewayModelProbe.mock.calls[1]?.[0]).toMatchObject({
@@ -329,6 +439,25 @@ describe("UpstreamModelManagerSheet direct add flow", () => {
     expect(api.gatewayModelProbe).toHaveBeenCalledTimes(2);
     expect(api.manageNativeModelCatalog).toHaveBeenCalledTimes(6);
     expect(await within(screen.getByTestId("upstream-model-vendor/model-latest")).findByText("已添加到 Codex")).toBeInTheDocument();
+  });
+
+  it.each([
+    ["upstream-service-unavailable", "服务暂不可用（503）"],
+    ["upstream-rate-limited", "暂时限流（429）"],
+  ])("shows the terminal %s even after an earlier unsupported effort", async (errorCode, label) => {
+    const user = userEvent.setup();
+    api.gatewayModelProbe.mockResolvedValueOnce(listing).mockResolvedValueOnce({
+      ...listing, status: "failed", errorCode,
+      reasoningResults: [
+        {effort: "low", status: "rejected_by_route", errorCode: "effort-rejected"},
+        {effort: "medium", status: "unknown", errorCode},
+      ],
+    });
+    renderSheet();
+    await clickProbeAndAdd(user);
+    const row = screen.getByTestId("upstream-model-vendor/model-latest");
+    expect(await within(row).findByText(label)).toBeInTheDocument();
+    expect(api.manageNativeModelCatalog).not.toHaveBeenCalledWith(expect.objectContaining({operation: "add"}));
   });
 
   it("does not add when no effort was explicitly accepted", async () => {

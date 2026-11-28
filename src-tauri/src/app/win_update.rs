@@ -3588,6 +3588,11 @@ fn uninstall_windows_codex_for_usb_bundle_impl(
     let managed_portable_roots = managed_portable_roots_for_bundle(settings);
     let mut report = uninstall_windows_codex_impl(settings, confirm, purge_user_data, true)?;
 
+    #[cfg(windows)]
+    if report.outcome.primary_ok {
+        resume_incomplete_usb_removal(&mut report)?;
+    }
+
     for root in managed_portable_roots {
         let primary_path = report
             .installed_before
@@ -3699,7 +3704,7 @@ fn uninstall_windows_codex_for_usb_bundle_impl(
 pub(crate) fn purge_bundle_codex_profile(notes: &mut Vec<String>) -> Result<bool, AppError> {
     codex_win_engine::purge_codex_user_data_with_recovery(
         notes,
-        Some(super::uninstall_cleanup::remove_tree_no_follow),
+        Some(super::uninstall_cleanup::recover_busy_profile),
     )
     .map_err(engine_err)
 }
@@ -3807,6 +3812,43 @@ fn managed_portable_roots_for_bundle(settings: &AppSettings) -> Vec<PathBuf> {
     roots.sort_by_key(|path| path.to_string_lossy().to_ascii_lowercase());
     roots.dedup_by(|left, right| same_windows_path_text(&left.to_string_lossy(), right));
     roots
+}
+
+#[cfg(windows)]
+fn resume_incomplete_usb_removal(report: &mut WinUninstallReport) -> Result<(), AppError> {
+    let Some(root) = usb_guard::current_usb_codex_root() else { return Ok(()); };
+    let mut store = ProvenanceStore::load();
+    let pending = store.pending_usb_removal.clone()
+        .filter(|(path, _)| same_windows_path_text(path, &root));
+    let previously_installed = store.managed.iter().any(|r|
+        r.source == "manager-installed-usb-portable" && same_windows_path_text(&r.path, &root));
+    if pending.is_none() && !previously_installed { return Ok(()); }
+    match std::fs::symlink_metadata(&root) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some((path, _)) = pending {
+                store.remove(&path);
+                store.save()?;
+            }
+            return Ok(());
+        }
+        Err(e) => return Err(AppError::Engine(format!("无法确认便携程序目录已清除：{e}"))),
+        Ok(_) => {}
+    }
+    // A recognizable app still goes through its original build/ownership checks.
+    if detect_portable_install(&root).is_some() { return Ok(()); }
+    let Some((path, expected)) = pending else {
+        fail_uninstall_postcondition(report, "unknown", format!(
+            "旧版卸载后程序目录仍存在，缺少目录身份记录，已保留供核对：{}", root.display()));
+        return Ok(());
+    };
+    let authorized = usb_guard::require_signed_codex_bundle("codex-uninstall-destination")?
+        .is_some_and(|bundle| same_windows_path_text(&path, &bundle.codex_root));
+    if !authorized { return Err(AppError::Engine("请插入原 U 盘后继续清理便携程序目录。".into())); }
+    super::uninstall_cleanup::remove_remaining_portable(&root, expected).map_err(AppError::Engine)?;
+    store.remove(&path);
+    store.save()?;
+    report.notes.push("已清除上次卸载中断留下的便携程序目录。".into());
+    Ok(())
 }
 
 fn uninstall_windows_codex_impl(
@@ -4031,6 +4073,18 @@ fn uninstall_windows_codex_impl(
         return Ok(report);
     }
 
+    #[cfg(windows)]
+    if usb_bundle && is_current_usb_portable(&installed_before) {
+        let path = Path::new(&installed_before.path);
+        if let Ok(id) = super::uninstall_cleanup::portable_directory_id(path) {
+            if store.pending_usb_removal.as_ref().is_some_and(|(old, old_id)|
+                same_windows_path_text(old, path) && *old_id != id) {
+                return Err(AppError::Engine("上次卸载的目录已被替换，已保留现有程序。".into()));
+            }
+            store.pending_usb_removal = Some((installed_before.path.clone(), id));
+            store.save()?;
+        }
+    }
     let portable = uninstall_portable(
         PathBuf::from(&installed_before.path).as_path(),
         purge_profile_now,

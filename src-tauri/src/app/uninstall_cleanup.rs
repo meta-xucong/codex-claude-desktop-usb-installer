@@ -1014,6 +1014,9 @@ pub fn deferred_cleanup_preflight(force_shared_cleanup: bool) -> Result<(), Stri
 mod handle_tree;
 
 #[cfg(windows)]
+pub(super) use handle_tree::remove_binding_file_if;
+
+#[cfg(windows)]
 pub(super) fn pin_readonly_path(path: &Path) -> Result<impl Drop, String> {
     handle_tree::Entry::open(path, false)
 }
@@ -1691,6 +1694,28 @@ fn check_tree(path: &Path) -> Result<(), String> {
     }
 }
 
+#[cfg(windows)]
+pub(super) fn remove_empty_directory(path: &Path) -> Result<(), String> {
+    handle_tree::remove_empty_directory(path)
+}
+
+#[cfg(windows)]
+pub(super) fn remove_managed_version(path: &Path) -> Result<(), String> {
+    handle_tree::remove_managed_version(path)?;
+    verify_absent(path)
+}
+
+#[cfg(windows)]
+pub(super) fn portable_directory_id(path: &Path) -> Result<[u64; 3], String> {
+    handle_tree::portable_directory_id(path)
+}
+
+#[cfg(windows)]
+pub(super) fn remove_remaining_portable(path: &Path, expected: [u64; 3]) -> Result<(), String> {
+    handle_tree::remove_remaining_portable(path, expected)?;
+    verify_absent(path)
+}
+
 pub(super) fn remove_tree_no_follow(path: &Path) -> Result<(), String> {
     let Some(metadata) = metadata_optional(path)? else {
         return Ok(());
@@ -1715,6 +1740,27 @@ pub(super) fn remove_tree_no_follow(path: &Path) -> Result<(), String> {
             Err(format!("拒绝未知文件类型：{}", path.display()))
         }
     }
+}
+
+pub(super) fn recover_busy_profile(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        if metadata_optional(path)?.is_none() { return Ok(()); }
+        handle_tree::remove_busy_profile(path)?;
+        verify_absent(path)
+    }
+    #[cfg(not(windows))]
+    { remove_tree_no_follow(path) }
+}
+
+#[cfg(windows)]
+pub(super) fn disconnect_usb_claude(local: &Path) -> Result<(), String> {
+    let managed = local.join("CodexAppManager").join("claude-desktop");
+    for leaf in ["connection.json", "desktop-pending.json", "desktop-version", "shared/ready-v1"] {
+        handle_tree::remove_binding_file(&managed.join(leaf))
+            .map_err(|error| format!("清理本机 Claude 绑定文件 {leaf} 失败：{error}"))?;
+    }
+    Ok(())
 }
 
 fn verify_absent(path: &Path) -> Result<(), String> {
@@ -3947,6 +3993,103 @@ mod tests {
         fn drop(&mut self) {
             let _ = remove_tree_no_follow(&self.0);
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plugin_clone_directory_holder() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let Some(root) = std::env::var_os("CODEX_UNINSTALL_TEST_LOCK_ROOT") else { return; };
+        let root = PathBuf::from(root);
+        let _hold = fs::OpenOptions::new().read(true).share_mode(3)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS)
+            .open(root.join("usb-codex-home/.tmp/plugins-clone-fixture")).unwrap();
+        fs::write(root.join("ready"), []).unwrap();
+        let end = Instant::now() + Duration::from_secs(30);
+        while !root.join("release").exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn plugin_clone_directory_lock_cleans_siblings_and_resumes_after_release() {
+        let temp = TempRoot::new();
+        let profile = temp.0.join("usb-codex-home");
+        let clone = profile.join(".tmp/plugins-clone-fixture");
+        fs::create_dir_all(&clone).unwrap();
+        fs::write(profile.join("z-unlocked"), b"remove").unwrap();
+        fs::write(temp.0.join("unrelated"), b"keep").unwrap();
+        let mut holder = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "app::uninstall_cleanup::tests::plugin_clone_directory_holder"])
+            .env("CODEX_UNINSTALL_TEST_LOCK_ROOT", &temp.0).spawn().unwrap();
+        let end = Instant::now() + Duration::from_secs(10);
+        while !temp.0.join("ready").exists() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(temp.0.join("ready").exists());
+        let error = remove_tree_no_follow(&profile).unwrap_err();
+        assert!(error.contains("plugins-clone-fixture") && error.contains("0xc0000043"), "{error}");
+        assert!(error.contains(&format!("PID {}", holder.id())), "{error}");
+        assert!(holder.try_wait().unwrap().is_none());
+        assert!(!profile.join("z-unlocked").exists());
+        let release = temp.0.join("release");
+        let signal = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(350));
+            fs::write(release, []).unwrap();
+        });
+        recover_busy_profile(&profile).unwrap();
+        signal.join().unwrap();
+        assert!(holder.wait().unwrap().success());
+        assert!(!profile.exists());
+        assert_eq!(fs::read(temp.0.join("unrelated")).unwrap(), b"keep");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn disconnecting_one_host_keeps_other_host_usb_and_private_claude_settings() {
+        let temp = TempRoot::new();
+        let host_a = temp.0.join("a");
+        let host_b = temp.0.join("b");
+        for local in [&host_a, &host_b] {
+            let owned = local.join("CodexAppManager/claude-desktop");
+            fs::create_dir_all(owned.join("shared")).unwrap();
+            for name in ["connection.json", "desktop-version", "desktop-pending.json", "shared/ready-v1"] {
+                fs::write(owned.join(name), b"same-test-binding").unwrap();
+            }
+            fs::create_dir_all(local.join("Claude-3p")).unwrap();
+            fs::write(local.join("Claude-3p/settings.json"), b"personal").unwrap();
+        }
+        let license = temp.0.join("usb-license.json");
+        fs::write(&license, b"fixture").unwrap();
+        disconnect_usb_claude(&host_a).unwrap();
+        disconnect_usb_claude(&host_a).unwrap();
+        for leaf in ["connection.json", "desktop-version", "desktop-pending.json", "shared/ready-v1"] {
+            assert!(!host_a.join("CodexAppManager/claude-desktop").join(leaf).exists());
+            assert!(host_b.join("CodexAppManager/claude-desktop").join(leaf).is_file());
+        }
+        assert_eq!(fs::read(host_a.join("Claude-3p/settings.json")).unwrap(), b"personal");
+        assert_eq!(fs::read(license).unwrap(), b"fixture");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn interrupted_portable_removal_resumes_only_for_original_directory() {
+        let temp = TempRoot::new();
+        let path = temp.0.join("Codex");
+        fs::create_dir(&path).unwrap();
+        let id = portable_directory_id(&path).unwrap();
+        fs::write(path.join("residue"), b"left").unwrap();
+        let parked = temp.0.join("original");
+        fs::rename(&path, &parked).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("unrelated"), b"keep").unwrap();
+        assert!(remove_remaining_portable(&path, id).is_err());
+        assert_eq!(fs::read(path.join("unrelated")).unwrap(), b"keep");
+        fs::rename(&path, temp.0.join("replacement")).unwrap();
+        fs::rename(parked, &path).unwrap();
+        remove_remaining_portable(&path, id).unwrap();
+        assert!(!path.exists());
     }
 
     #[cfg(windows)]

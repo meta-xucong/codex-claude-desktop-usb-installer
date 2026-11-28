@@ -99,6 +99,7 @@ export function Uninstall({
   const platform = currentPlatform();
   const win = platform === "windows";
   const bundledWindows = win && bundleMode;
+  const [dualEdition, setDualEdition] = useState(false);
   const codexHome = codexHomeDisplay(platform);
   const [cleanupPending, setCleanupPending] = useState(false);
   const [sharedCleanupDeferred, setSharedCleanupDeferred] = useState(false);
@@ -131,13 +132,14 @@ export function Uninstall({
     setProbe("loading");
     try {
       const s = win ? await managerApi.winStatus() : await managerApi.macStatus();
+      setDualEdition(bundledWindows && "usbClaudeIncluded" in s && s.usbClaudeIncluded === true);
       if (s.status === "managed") setProbe("managed");
       else if (s.status === "external") setProbe("external");
       else setProbe("none");
     } catch {
       setProbe("error");
     }
-  }, [win]);
+  }, [win, bundledWindows]);
 
   useEffect(() => {
     void refreshProbe();
@@ -340,10 +342,13 @@ export function Uninstall({
         <span className="rsub mono path" style={DATA_PATH_STYLE}>{CCSWITCH_DATA_PATHS}</span>
       </p>
       <p><strong>{t("uninstall.bundle.purgeManager")}</strong></p>
-      <p>{t("uninstall.bundle.mediaKeep")}</p>
+      <p>{t(dualEdition ? "dual.uninstallScope" : "uninstall.bundle.mediaKeep")}</p>
     </div>
   );
-  const errorBanner = error ? (
+  const profileDetail = profileRetryId ? (errorDetail ?? doneDetail ?? "") : "";
+  const profileBlocked = /os error (?:32|33)\b|0xc0000043/i.test(profileDetail);
+  const lockOwner = profileBlocked ? profileDetail.match(/\[in use: ([^\]\r\n]+)\]/i)?.[1] : null;
+  const errorBanner = error && !profileBlocked ? (
     <>
       <StatusBanner tone="err">{error}</StatusBanner>
       {errorDetail ? (
@@ -387,7 +392,7 @@ export function Uninstall({
   return (
     <div className={`pop${bundledWindows ? " uninstall-pop" : ""}`}>
       <NavBar
-        title={t(bundledWindows ? "uninstall.bundle.heading" : "uninstall.heading")}
+        title={t(dualEdition ? "dual.uninstallApps" : bundledWindows ? "uninstall.bundle.heading" : "uninstall.heading")}
         onBack={() => void goBack()}
         disableBack={busy || retryBusy || cleanupPending || handoffBusy}
       />
@@ -401,7 +406,7 @@ export function Uninstall({
                 className="pop"
               />
               <div className="headline">
-                {t(bundledWindows ? "uninstall.bundle.heading" : "uninstall.heading")}
+                {t(dualEdition ? "dual.uninstallApps" : bundledWindows ? "uninstall.bundle.heading" : "uninstall.heading")}
               </div>
               <div className="desc">{done}</div>
             </section>
@@ -431,7 +436,13 @@ export function Uninstall({
             ) : null}
             {partialOutcome || profileRetryId ? (
               <>
-                <StatusBanner tone="warn">{t("uninstall.partial.title")}</StatusBanner>
+                <StatusBanner tone="warn">{profileBlocked ? t("uninstall.partial.locked") : t("uninstall.partial.title")}{lockOwner ? ` (${lockOwner})` : ""}</StatusBanner>
+                {profileBlocked && errorDetail ? (
+                  <details className="manual-existing-meta">
+                    <summary>{t("home.error.details")}</summary>
+                    <pre className="errdetails">{errorDetail}</pre>
+                  </details>
+                ) : null}
                 <div className="actions">
                   {partialOutcome?.recoveryActions.includes("cleanup_metadata") ? (
                     <button
@@ -488,13 +499,13 @@ export function Uninstall({
             <section className="hero" style={{ marginTop: 8 }}>
               <Ring icon="trash" variant="danger" />
               <div className="headline" style={{ fontSize: 18 }}>
-                {t(bundledWindows ? "uninstall.bundle.heading" : "uninstall.heading")}
+                {t(dualEdition ? "dual.uninstallApps" : bundledWindows ? "uninstall.bundle.heading" : "uninstall.heading")}
               </div>
               <div className="desc">
-                {t(bundledWindows ? "uninstall.bundle.shortWarn" : "uninstall.warn")}
+                {t(dualEdition ? "dual.uninstallScope" : bundledWindows ? "uninstall.bundle.shortWarn" : "uninstall.warn")}
               </div>
               {bundledWindows ? (
-                <Tooltip content={t("uninstall.bundle.warn")}>
+                <Tooltip content={t(dualEdition ? "dual.uninstallScope" : "uninstall.bundle.warn")}>
                   <span className="tooltip-icon uninstall-hero-help" aria-label={t("themes.details")}>
                     <Icon name="info" />
                   </span>
@@ -609,7 +620,7 @@ export function Uninstall({
                 <Icon name="trash" />
                 {busy
                   ? t("uninstall.working")
-                  : t(bundledWindows ? "uninstall.bundle.confirm" : "uninstall.confirm")}
+                  : t(dualEdition ? "dual.uninstallApps" : bundledWindows ? "uninstall.bundle.confirm" : "uninstall.confirm")}
               </button>
               <button className="btn ghost" onClick={onBack} disabled={busy}>
                 {t("uninstall.cancel")}
@@ -628,7 +639,7 @@ export function Uninstall({
       >
         <Ring icon="trash" variant="danger" />
         <h3 id={confirm1TitleId}>
-          {t(bundledWindows ? "uninstall.bundle.confirm1.title" : "uninstall.confirm1.title")}
+          {t(dualEdition ? "dual.uninstallApps" : bundledWindows ? "uninstall.bundle.confirm1.title" : "uninstall.confirm1.title")}
         </h3>
         <p id={confirm1BodyId}>
           {bundledWindows ? t("uninstall.bundle.confirm1.scope") : t("uninstall.confirm1.bodyPurge")}

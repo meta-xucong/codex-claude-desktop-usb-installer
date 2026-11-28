@@ -2,6 +2,8 @@
 
 Windows x64 双客户端开发仓库。管理器提供「一键安装 Codex 和 Claude」以及两个独立的启动入口。本仓库的起点是 2026-11-23 的双客户端开发源码。纯 Codex 发行线由[原仓库的稳定标签](https://github.com/meta-xucong/codex-desktop-usb-installer/tree/usb-runtime-261117-1122)维护。
 
+当前源码基线对应 `usb-claude-manual-effort-1128`。随包 Codex 为 `26.1111.21308`；Claude Desktop 为 `6.28899.6`，配套 Code 为 `2.1.330`。该版 Claude 默认只保留原生模型，手动添加的第三方模型按探测结果提供思考强度选项。
+
 ## 开发入口
 
 | 内容 | 文件 |
@@ -19,6 +21,6 @@ Windows x64 双客户端开发仓库。管理器提供「一键安装 Codex 和 
 1. 将纯 Codex 稳定源码检出到相邻目录。把该标签下 `installer-pack/runtime/bundled/` 的运行时归档、安装程序和 `python-wheels/` 按原层级放回本仓库，并将同一标签的 CUA helper 放回 `src-tauri/resources/codex-cua-helper-experiment/codex-computer-use-mta-wrapper-candidate-v3.exe`。[固定源码标签](https://github.com/meta-xucong/codex-desktop-usb-installer/tree/usb-runtime-261117-1122)
 2. 按离线说明获取 Chrome Headless Shell、FFmpeg GPL 和 HyperFrames 三个 Release 附件。Codex MSIX、VC++ 和 WebView2 离线安装程序仍按原构建流程准备。[离线输入清单与下载命令](docs/OFFLINE-BUILD-INPUTS-20261116.md)
 3. 用本仓库的 `tools/build-ccswitch-with-env-patch.ps1` 从固定上游版本及双客户端补丁生成配套 CCSwitch，将产物目录传给 `tools/build-installer.ps1 -CcswitchArtifactDir`。USB CUA 版本使用该构建入口的 `-UsbCuaHelper` 参数；正式签名材料由发布方在本机提供。
-4. 在同一介质目录准备 `Claude-6.28899.2-x64-offline.exe` 和 `claude-code-2.1.328-win32-x64.exe.zst`。沿用原有的安装器与 USB 布局构建参数，并向 `tools/build-oneclick-usb-layout.ps1` 传入 `-ClaudeMediaSource <介质目录>`。脚本将两份文件及与管理器配套的 worker 写入输出包。
+4. 在同一介质目录准备 `Claude-6.28899.6-x64.exe`、`claude-code-2.1.330.zst` 和 `Git-2.56.1-64-bit.exe`。沿用原有的安装器与 USB 布局构建参数，并向 `tools/build-oneclick-usb-layout.ps1` 传入 `-ClaudeMediaSource <介质目录>`。脚本将这三份文件及配套的部署脚本写入输出包。
 
 账号、签名库、客户 U 盘许可证和实际运行记录由持有人在本地管理。

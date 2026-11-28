@@ -9,6 +9,8 @@ pub mod ccswitch;
 pub mod channels;
 pub mod claude_desktop;
 #[cfg(windows)]
+pub(crate) mod claude_uninstall;
+#[cfg(windows)]
 pub(crate) mod claude_session;
 pub mod codex_agents_hint;
 pub mod codex_config_guard;

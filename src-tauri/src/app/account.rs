@@ -157,9 +157,9 @@ fn retry_delay(attempt: u32) -> Duration {
     )
 }
 
-fn upstream_unavailable(operation: &str, attempts: u32) -> AppError {
+fn upstream_unavailable(operation: &str, attempts: u32, cause: &str) -> AppError {
     AppError::Engine(format!(
-        "{operation}失败：404token 上游服务器/网络暂时不可达（已重试 {attempts} 次），这不是本地安装问题"
+        "{operation}失败：访问 404token 未成功（{cause}，共尝试 {attempts} 次）。请稍后重试。"
     ))
 }
 
@@ -179,23 +179,22 @@ where
     for attempt in 1..=ACCOUNT_MAX_ATTEMPTS {
         match request().await {
             Ok(response) if retryable_status(response.status().as_u16()) => {
+                let status = response.status().as_u16();
+                log::warn!("404token {operation} transient HTTP {status} on attempt {attempt}/{ACCOUNT_MAX_ATTEMPTS}");
                 if attempt == ACCOUNT_MAX_ATTEMPTS {
-                    return Err(upstream_unavailable(operation, attempt));
+                    return Err(upstream_unavailable(operation, attempt, &format!("HTTP {status}")));
                 }
-                log::warn!(
-                    "404token {operation} returned transient HTTP {} on attempt {attempt}/{ACCOUNT_MAX_ATTEMPTS}",
-                    response.status().as_u16()
-                );
                 drop(response);
                 tokio::time::sleep(retry_delay(attempt)).await;
             }
             Ok(response) => return Ok(response),
             Err(error) => {
-                log::warn!(
-                    "404token {operation} network attempt {attempt}/{ACCOUNT_MAX_ATTEMPTS} failed: {error}"
-                );
+                let cause = if error.is_timeout() { "请求超时" } else if error.is_connect() {
+                    "连接失败"
+                } else { "网络传输失败" };
+                log::warn!("404token {operation} attempt {attempt}/{ACCOUNT_MAX_ATTEMPTS}: {cause}");
                 if attempt == ACCOUNT_MAX_ATTEMPTS {
-                    return Err(upstream_unavailable(operation, attempt));
+                    return Err(upstream_unavailable(operation, attempt, cause));
                 }
                 tokio::time::sleep(retry_delay(attempt)).await;
             }
@@ -241,14 +240,7 @@ async fn error_from_response(operation: &str, response: reqwest::Response) -> Ap
     let status = response.status();
     let status_code = status.as_u16();
 
-    // Read body for logging but never expose it to users
-    let body = response.text().await.unwrap_or_default();
-
-    // Log detailed error for debugging (truncated)
-    let detail = body.chars().take(200).collect::<String>();
-    if !detail.is_empty() {
-        log::warn!("404token {operation} HTTP {status_code}: {detail}");
-    }
+    log::warn!("404token {operation} HTTP {status_code}");
 
     // Return safe, user-friendly message
     AppError::Engine(safe_error_message(operation, status_code))
@@ -625,6 +617,29 @@ mod tests {
     }
 
     #[test]
+    fn login_preserves_final_http_status_and_can_retry_without_reinstall() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let handle = thread::spawn(move || {
+            for status in ["503 Service Unavailable", "503 Service Unavailable", "503 Service Unavailable", "200 OK"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0u8; 1024];
+                let n = stream.read(&mut request).unwrap();
+                assert!(request[..n].starts_with(b"POST /api/v1/auth/login "));
+                send_fixture_response(stream, status, "{}");
+            }
+        });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let send = || client.post(format!("http://{address}{LOGIN_PATH}")).send();
+        let error = runtime.block_on(send_with_retry("登录", send)).unwrap_err().to_string();
+        assert!(error.contains("HTTP 503") && error.contains("共尝试 3 次"), "{error}");
+        assert!(runtime.block_on(send_with_retry("登录", send)).unwrap().status().is_success());
+        handle.join().unwrap();
+    }
+
+    #[test]
     fn upstream_retry_reaches_success_after_a_transient_response() {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind account retry fixture");
         let address = listener.local_addr().expect("fixture address");
@@ -644,6 +659,7 @@ mod tests {
 
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .build()
             .expect("build account retry client");
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -666,6 +682,7 @@ mod tests {
         drop(listener);
         let _ = rustls::crypto::ring::default_provider().install_default();
         let client = reqwest::Client::builder()
+            .no_proxy()
             .build()
             .expect("build account retry client");
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -678,9 +695,8 @@ mod tests {
             }))
             .expect_err("closed upstream should exhaust retries");
         let text = error.to_string();
-        assert!(text.contains("404token 上游服务器/网络暂时不可达"));
-        assert!(text.contains("已重试 3 次"));
-        assert!(text.contains("不是本地安装问题"));
+        assert!(text.contains("连接失败"), "{text}");
+        assert!(text.contains("共尝试 3 次"));
     }
 
     #[test]

@@ -30,6 +30,21 @@ const RELEASE_REVOCATION_KEY_PINS: &[(&str, &str)] = &[(
 )];
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        let windir = PathBuf::from(env::var_os("SystemRoot").expect("Windows build host required"));
+        let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ClaudeCredentialHost.exe");
+        let host = "src/app/ClaudeCredentialHost.cs";
+        let script = "src/app/claude_credential.ps1";
+        println!("cargo:rerun-if-changed={host}");
+        println!("cargo:rerun-if-changed={script}");
+        let automation = windir.join("Microsoft.NET/assembly/GAC_MSIL/System.Management.Automation/v4.0_3.0.0.0__31bf3856ad364e35/System.Management.Automation.dll");
+        let app = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").unwrap()).join("src").join("app");
+        let status = std::process::Command::new(windir.join("Microsoft.NET/Framework64/v4.0.30319/csc.exe"))
+            .args(["/nologo", "/platform:x64", "/optimize+", "/target:exe", "/codepage:65001"])
+            .arg(format!("/r:{}", automation.display())).arg(format!("/resource:{},credential.ps1", app.join("claude_credential.ps1").display()))
+            .arg(format!("/out:{}", output.display())).arg(app.join("ClaudeCredentialHost.cs")).status().expect("compile Claude credential host");
+        assert!(status.success(), "Claude credential host compilation failed");
+    }
     for path in [
         BASE_SOURCE_RELATIVE,
         BASE_FILE_MANIFEST_RELATIVE,

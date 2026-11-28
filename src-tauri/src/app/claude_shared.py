@@ -137,10 +137,21 @@ def model_name(row):
 def manage_models(profile, state, request):
     receipt = state / "models.json"
     data = read_json(profile)
-    actual = {k: data[k] for k in MODEL_FIELDS if k in data}
     saved = read_json(receipt, [])
     # Legacy receipts describe projected rows, never their original order/default.
     owned = saved if isinstance(saved, dict) else {}
+    fields = MODEL_FIELDS
+    endpoint = "inferenceGatewayBaseUrl"
+    if request.get("relayUrl") or endpoint in owned.get("applied", {}) or endpoint in owned.get("pending", {}):
+        fields += (endpoint, "inferenceCredentialHelper")
+        # An older receipt can already own the model order before the first extra is appended.
+        if owned and endpoint not in owned.get("applied", {}) and endpoint not in owned.get("pending", {}):
+            for key in ("original", "applied", "before", "pending"):
+                if key in owned:
+                    for field in (endpoint, "inferenceCredentialHelper"):
+                        if field in data:
+                            owned[key][field] = data[field]
+    actual = {k: data[k] for k in fields if k in data}
     if "pending" in owned:
         if actual == owned["pending"]:
             owned["applied"] = actual
@@ -150,7 +161,52 @@ def manage_models(profile, state, request):
         owned.pop("before")
         save(receipt, owned)
     action = request["operation"]
-    if action == "reset":
+    if action in ("migrate", "pickerOptions"):
+        # Convert only rows the old desktop already had. Preserve their names,
+        # order, default and reset ownership; never seed rows from the directory.
+        def convert(row):
+            name = model_name(row)
+            if action == "pickerOptions":
+                if name not in request["options"]:
+                    return row
+                options = request["options"][name]
+                entry = dict(row) if isinstance(row, dict) else {"name": name}
+                for key in ("behavesAs", "maxEffort"):
+                    if options is None:
+                        entry.pop(key, None)
+                    else:
+                        entry[key] = options[key]
+                return entry
+            wire = request["entries"].get(name)
+            if not wire:
+                return row
+            entry = dict(row) if isinstance(row, dict) else {}
+            entry.update(name=wire, labelOverride=entry.get("labelOverride") or name)
+            return entry
+
+        def converted(snapshot):
+            rows = snapshot.get("inferenceModels", [])
+            result = [convert(row) for row in rows]
+            if result == rows:
+                return snapshot
+            if action == "pickerOptions":
+                return dict(snapshot, inferenceModels=result)
+            return dict(snapshot, inferenceModels=result, inferenceGatewayBaseUrl=request["relayUrl"],
+                        inferenceCredentialHelper=request["relayHelper"])
+
+        target = converted(actual)
+        if target == actual:
+            return
+        if not owned or owned.get("applied") != actual:
+            owned = {"original": target, "added": []}
+        else:
+            owned["original"] = converted(owned["original"])
+            owned["added"] = [convert(row) for row in owned.get("added", [])]
+            if action == "migrate" and owned.get("preferred") in request["entries"]:
+                owned["preferred"] = request["entries"][owned["preferred"]]
+    elif action == "nativeOnly":
+        target = dict(actual, inferenceModels=request["directory"], modelDiscoveryEnabled=False)
+    elif action == "reset":
         if not owned:
             return
         original, applied = owned["original"], owned["applied"]
@@ -168,6 +224,14 @@ def manage_models(profile, state, request):
                 keep = [next(ordered) if v in common else v for v in keep]
             if keep != entries:
                 target["inferenceModels"] = keep
+            if (endpoint in applied and actual.get(endpoint) == applied[endpoint]
+                    and not any(model_name(v).startswith(("local-extra/", "local-extra-")) for v in keep)):
+                for field in (endpoint, "inferenceCredentialHelper"):
+                    if actual.get(field) == applied.get(field):
+                        if field in original:
+                            target[field] = original[field]
+                        else:
+                            target.pop(field, None)
     else:
         chosen = request["model"]
         rows = list(actual.get("inferenceModels") or [])
@@ -179,7 +243,11 @@ def manage_models(profile, state, request):
         if chosen not in names:
             if action != "add":
                 raise ValueError("model is not available")
-            rows.append(request["entry"])
+            previous = request.get("replaceLegacyId")
+            if previous is not None and previous in names:
+                rows[names.index(previous)] = request["entry"]
+            else:
+                rows.append(request["entry"])
         elif action == "add":
             return
         if action == "default":
@@ -187,6 +255,10 @@ def manage_models(profile, state, request):
         if len(rows) > 200:
             raise ValueError("Claude model list is full")
         target = dict(actual, inferenceModels=rows)
+        if request.get("relayUrl"):
+            target[endpoint] = request["relayUrl"]
+            if request.get("relayHelper"):
+                target["inferenceCredentialHelper"] = request["relayHelper"]
         if not actual.get("inferenceModels") or "modelDiscoveryEnabled" not in actual and len(rows) == 1:
             target["modelDiscoveryEnabled"] = False
         if target == actual:
@@ -195,16 +267,18 @@ def manage_models(profile, state, request):
             owned = {"original": actual, "applied": actual, "added": []}
         if action == "add":
             owned["added"].append(request["entry"])
+        if action == "default":
+            owned["preferred"] = chosen
     latest = read_json(profile)
-    if {k: latest[k] for k in MODEL_FIELDS if k in latest} != actual or latest.get("inferenceCredentialHelper") != data.get("inferenceCredentialHelper"):
+    if {k: latest[k] for k in fields if k in latest} != actual or latest.get("inferenceCredentialHelper") != data.get("inferenceCredentialHelper"):
         raise ValueError("Claude profile changed during save")
     if target != actual:
         save(receipt, dict(owned, before=actual, pending=target))
-        for k in MODEL_FIELDS:
+        for k in fields:
             latest.pop(k, None)
         latest.update(target)
         save(profile, latest)
-    if action == "reset":
+    if action in ("reset", "nativeOnly"):
         receipt.unlink(missing_ok=True)
     else:
         save(receipt, dict(owned, applied=target))

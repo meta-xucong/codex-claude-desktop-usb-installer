@@ -38,6 +38,8 @@ pub enum ProbeError {
     Unauthorized,
     Http,
     Http400,
+    RateLimited,
+    ServiceUnavailable,
     UnsupportedStore,
     InvalidResponse,
     InvalidCall,
@@ -57,6 +59,8 @@ impl ProbeError {
             Self::Cancelled => "probe-cancelled",
             Self::Unauthorized => "upstream-auth",
             Self::Http => "upstream-http",
+            Self::RateLimited => "upstream-rate-limited",
+            Self::ServiceUnavailable => "upstream-service-unavailable",
             Self::Http400 => "upstream-http-400",
             Self::UnsupportedStore => "upstream-store-unsupported",
             Self::InvalidResponse => "upstream-response",
@@ -78,6 +82,8 @@ impl ProbeError {
                 | Self::Cancelled
                 | Self::Unauthorized
                 | Self::Http
+                | Self::RateLimited
+                | Self::ServiceUnavailable
                 | Self::Http400
                 | Self::BudgetExhausted
                 | Self::ContextChanged
@@ -88,6 +94,8 @@ impl ProbeError {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct ProtocolDiagnostic {
     pub request_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub http_status: Option<u16>,
     pub response_id: Option<String>,
     pub call_id: Option<String>,
     pub event_sequence: Option<u64>,
@@ -110,6 +118,7 @@ impl ProtocolDiagnostic {
         Self {
             request_id: None,
             response_id: None,
+            http_status: None,
             call_id: None,
             event_sequence: None,
             model_id: public_id(model),
@@ -121,6 +130,12 @@ impl ProtocolDiagnostic {
     }
     pub fn request(&mut self, id: Option<&str>) {
         self.request_id = opaque(id);
+    }
+    pub fn http(&mut self, status: u16, headers: &reqwest::header::HeaderMap) {
+        self.http_status = Some(status);
+        let id = ["x-request-id", "x-client-request-id"].iter().find_map(|name|
+            headers.get(*name)?.to_str().ok().filter(|s| !s.is_empty() && s.len() <= 512));
+        self.request(id);
     }
     pub fn response(&mut self, id: Option<&str>) {
         self.response_id = opaque(id);
@@ -168,6 +183,21 @@ mod tests {
         assert_eq!(record.adapter_version, None);
         assert_eq!(record.run_id.as_deref(), Some("probe-fixture-1"));
     }
+    #[test]
+    fn gateway_status_and_returned_correlation_id_are_preserved_without_logging_raw_ids() {
+        let mut diag = ProtocolDiagnostic::new("claude-messages", Some("fixture"));
+        let mut headers = reqwest::header::HeaderMap::new();
+        headers.insert("x-client-request-id", "client-secret-fixture".parse().unwrap());
+        diag.http(403, &headers);
+        assert_eq!(diag.request_id, opaque(Some("client-secret-fixture")));
+        headers.insert("x-request-id", "request-fixture".parse().unwrap());
+        diag.http(503, &headers);
+        assert_eq!(diag.http_status, Some(503));
+        assert_eq!(diag.request_id, opaque(Some("request-fixture")));
+        let record = serde_json::to_string(&diag).unwrap();
+        assert!(!record.contains("client-secret-fixture") && !record.contains("request-fixture"));
+    }
+
     #[test]
     fn public_model_ids_remain_useful_and_correlation_is_stable() {
         let mut record = ProtocolDiagnostic::new("tools", Some("vendor/arbitrary-model"));

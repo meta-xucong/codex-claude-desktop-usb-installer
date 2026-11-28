@@ -40,6 +40,9 @@ pub struct ProvenanceStore {
     pub schema_version: u32,
     #[serde(default)]
     pub managed: Vec<ManagedRecord>,
+    /// The verified USB app directory being uninstalled. Only recorded at uninstall.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_usb_removal: Option<(String, [u64; 3])>,
 }
 
 impl Default for ProvenanceStore {
@@ -47,6 +50,7 @@ impl Default for ProvenanceStore {
         Self {
             schema_version: CURRENT_SCHEMA_VERSION,
             managed: Vec::new(),
+            pending_usb_removal: None,
         }
     }
 }
@@ -132,13 +136,16 @@ impl ProvenanceStore {
     }
 
     pub fn remove(&mut self, path: &str) {
+        if self.pending_usb_removal.as_ref().is_some_and(|(root, _)| root.eq_ignore_ascii_case(path)) {
+            self.pending_usb_removal = None;
+        }
         self.managed.retain(|r| r.path != path);
     }
 
     /// Record (or refresh) a managed install, keyed by path.
     pub fn record(&mut self, path: String, build: u64, source: &str) {
         self.schema_version = CURRENT_SCHEMA_VERSION;
-        self.managed.retain(|r| r.path != path);
+        self.remove(&path);
         self.managed.push(ManagedRecord {
             path,
             build,

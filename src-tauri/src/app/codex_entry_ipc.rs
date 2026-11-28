@@ -164,12 +164,19 @@ fn handle_connection(
 ) -> Result<(), String> {
     let response = match read_request(pipe) {
         Ok(request) if request.schema_version == 1 && valid_request_id(&request.request_id)
-            && request.args.as_slice() == ["--claude-account-status"] => {
+            && (request.args.as_slice() == ["--claude-account-status"] ||
+                matches!(request.args.as_slice(), [action, _] if action == "--claude-model-connection")) => {
             // Return only the signed license identity. This live decision must never be cached.
             if !crate::app::claude_session::contains(client_pid) {
                 return write_response(pipe, &EntryResponse::error("请从 U 盘管理器启动 Claude。"));
             }
             match crate::app::usb_guard::claude_account() {
+                Ok((_, identity, _)) if request.args.len() == 2 => {
+                    match crate::app::claude_desktop::model_relay::helper_token(&request.args[1], &identity) {
+                        Ok(token) => EntryResponse {ok: true, message: format!("{identity}|{token}")},
+                        Err(_) => EntryResponse::error("Claude 本地模型连接不可用。"),
+                    }
+                }
                 Ok((_, identity, _)) => EntryResponse { ok: true, message: identity },
                 Err(_) => EntryResponse::error("当前 U 盘账号不可用。"),
             }

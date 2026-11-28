@@ -2,7 +2,9 @@ use crate::errors::AppError;
 use std::path::Path;
 
 #[cfg(windows)]
-const DESKTOP_INSTALLER: &str = "payload/claude/Claude-6.28899.2-x64-offline.exe";
+const BUNDLED_PAIR: &str = "6.28899.6.0/2.1.330";
+#[cfg(windows)]
+const DESKTOP_INSTALLER: &str = "payload/claude/Claude-6.28899.6-x64.exe";
 
 #[cfg(windows)]
 fn stage_desktop(powershell: &Path, media_dir: &Path, updating: bool, expected: Option<&str>, progress: &(impl Fn(&str) + Sync)) -> Result<String, AppError> {
@@ -152,6 +154,15 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
         if expected != identity { return Err(AppError::Engine("当前 U 盘账号已更换，请刷新模型目录。".into())); }
         env.push(("CAM_CLAUDE_MODEL_REQUEST".into(), payload.into()));
     }
+    if matches!(action, "update" | "prepare") {
+        env.push(("CAM_CLAUDE_PICKER_PAIRS".into(), PICKER_PAIRS.into()));
+    }
+    if action == "update" {
+        env.push(("CAM_CLAUDE_EXPECTED_PAIR".into(), expected.unwrap_or("").into()));
+    }
+    if action == "prepare" {
+        env.push(("CAM_CLAUDE_USE_BUNDLED".into(), if expected == Some("bundled") { "1" } else { "0" }.into()));
+    }
     let mut progress_path = None;
     if matches!(action, "prepare" | "update" | "capabilities" | "skills" | "models" | "connections") {
         let home = usb_guard::local_data_paths()?.codex_home;
@@ -183,12 +194,18 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
     if action == "prepare" || action == "update" {
         verify_deployment_bundle()?;
     }
+    let native_helper = || {
+        use base64::Engine as _;
+        ("CAM_CLAUDE_HELPER_EXE".into(), base64::engine::general_purpose::STANDARD
+            .encode(include_bytes!(concat!(env!("OUT_DIR"), "/ClaudeCredentialHost.exe"))).into())
+    };
     if action == "prepare" {
         // Install and launch workers run as the interactive user. The worker removes
         // this hand-off from its environment before starting any child process.
         env.push(("CAM_CLAUDE_CONNECTION".into(), OsString::from(&key)));
         env.push(("CAM_CLAUDE_SWITCH".into(), root.join("ccswitch").join(super::ccswitch::CCSWITCH_EXECUTABLE).into()));
         env.push(("CAM_CLAUDE_HELPER_BODY".into(), include_str!("claude_credential.ps1").into()));
+        env.push(native_helper());
     }
     let powershell = super::runtime::windows_powershell()?;
     let script = root.join("payload/claude/claude-desktop-worker.ps1");
@@ -196,7 +213,7 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
     let args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
         include_str!("claude_launch.ps1")]
         .map(OsString::from);
-    let run = |env: &[(OsString, OsString)]| {
+    let run_once = |env: &[(OsString, OsString)]| {
         let lease = if action == "open" { Some(usb_guard::claude_session_lease(&identity)?) } else { None };
         let launch = || match lease {
             Some(id) => super::claude_session::launch(id, &powershell, &args, env),
@@ -217,6 +234,31 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
         }
         Ok::<u32, AppError>(code)
     };
+    let run = |env: &[(OsString, OsString)]| -> Result<u32, AppError> {
+        let mut code = run_once(env)?;
+        let mut retry_env = Vec::new();
+        if code == 55 && matches!(action, "prepare" | "update") {
+            let local = usb_guard::local_data_paths()?.local_app_data;
+            let request = models::picker_migration(&local, &identity)?;
+            retry_env.extend_from_slice(env);
+            retry_env.push(("CAM_CLAUDE_MODEL_REQUEST".into(), request.to_string().into()));
+            if action == "update" { retry_env.push(native_helper()); }
+            code = run_once(&retry_env)?;
+        }
+        if code == 52 && matches!(action, "open" | "update" | "models") {
+            if retry_env.is_empty() { retry_env.extend_from_slice(env); }
+            retry_env.push(native_helper());
+            code = run_once(&retry_env)?;
+        }
+        if !matches!(code, 49 | 50) { return Ok(code); }
+        // Requested by the desktop user only for a fresh binding or an offline seed.
+        let scheme = if code == 50 { "x-api-key" } else { "bearer" };
+        let rows = models::directory(&key, &serde_json::json!(scheme))
+            .map(|rows| models::default_entries(&rows)).unwrap_or(serde_json::Value::Null);
+        if retry_env.is_empty() { retry_env.extend_from_slice(env); }
+        retry_env.push(("CAM_CLAUDE_NATIVE_DEFAULTS".into(), rows.to_string().into()));
+        run_once(&retry_env)
+    };
     env.push(("CAM_CLAUDE_PREPARE_PART".into(), "desktop".into()));
     if action == "prepare" { stage("desktop"); }
     let mut code = run(&env)?;
@@ -225,7 +267,7 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
         verify_deployment_bundle()?;
         env.retain(|(k, _)| k != "CAM_CLAUDE_PREPARE_PART");
         env.push(("CAM_CLAUDE_PREPARE_PART".into(), "upgrade-shared".into()));
-        env.push(("CAM_CLAUDE_CONNECTION".into(), key.into()));
+        env.push(("CAM_CLAUDE_CONNECTION".into(), OsString::from(&key)));
         env.push(("CAM_CLAUDE_SWITCH".into(), root.join("ccswitch").join(super::ccswitch::CCSWITCH_EXECUTABLE).into()));
         env.push(("CAM_CLAUDE_CODEX_HOME".into(), usb_guard::local_data_paths()?.codex_home.into()));
         env.push(("CAM_CLAUDE_SHARED".into(), include_str!("claude_shared.py").into()));
@@ -269,6 +311,9 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
             36 => "Claude 技能未同步完成，请重试当前操作。",
             37 => "Claude 模型设置未保存，请刷新当前列表后重试。",
             38 => "Claude 工具连接未同步完成，请重试当前操作。",
+            53 => "目标桌面与 Code 的版本配对尚未验证可手动添加第三方模型，已保留当前版本。",
+            54 => "已没有待恢复的 Claude 更新，请重新检查更新。",
+            51 => "Claude Code 所需的 Git 或 Bash 未能运行。请检查本机 Git 安装后重试。",
             39 => "Windows PowerShell 执行策略阻止了 Claude 安装助手。请联系本机管理员核对策略。",
             40 => "Windows PowerShell 未能加载随包 Claude 安装助手。请检查双端安装包和本机策略。",
             _ => return Err(AppError::Engine(format!("Claude 本机检查或部署失败（{code}）。"))),
@@ -297,6 +342,9 @@ pub fn sync_if_installed(_action: &'static str) -> Result<&'static str, AppError
 #[cfg(windows)]
 #[path = "claude_models.rs"]
 pub mod models;
+#[cfg(windows)]
+#[path = "claude_model_relay.rs"]
+pub(crate) mod model_relay;
 
 #[cfg(windows)]
 pub fn status() -> Result<&'static str, AppError> {
@@ -310,9 +358,34 @@ fn desktop_version(value: &str) -> Option<[u16; 4]> {
 }
 
 #[cfg(windows)]
+const PICKER_PAIRS: &str = include_str!("claude_picker_pairs.json");
+
+#[cfg(windows)]
+fn picker_pairs() -> &'static std::collections::BTreeMap<String, String> {
+    static PAIRS: std::sync::OnceLock<std::collections::BTreeMap<String, String>> = std::sync::OnceLock::new();
+    PAIRS.get_or_init(|| serde_json::from_str(PICKER_PAIRS).expect("invalid bundled Claude picker pairs"))
+}
+
+#[cfg(windows)]
+fn installed_picker(version: &str) -> Option<&'static str> {
+    if desktop_version(version).is_none() { return None; }
+    let programs = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"))?;
+    let receipt = Path::new(&programs).join("CodexUsbClaudeDesktop").join(version).join("release.json");
+    let pair: serde_json::Value = serde_json::from_reader(std::fs::File::open(receipt).ok()?).ok()?;
+    if pair["desktop"] != version { return None; }
+    picker_pairs().get(&format!("{version}/{}", pair["code"].as_str()?)).map(String::as_str)
+}
+
+#[cfg(windows)]
+fn supports_manual_add(target: &str) -> bool {
+    picker_pairs().get(target).is_some_and(|mode| mode == "mixed")
+}
+
+#[cfg(windows)]
 pub fn check_update() -> Result<serde_json::Value, AppError> {
     use serde_json::{Value, json};
-    let base = super::usb_guard::local_data_paths()?.local_app_data.join("CodexAppManager/claude-desktop");
+    let local = super::usb_guard::local_data_paths()?.local_app_data;
+    let base = local.join("CodexAppManager/claude-desktop");
     if base.join("desktop-pending.json").try_exists().map_err(|e| AppError::Engine(e.to_string()))? { return Ok(json!({"kind":"recover"})); }
     let current = match std::fs::read_to_string(base.join("desktop-version")) {
         Ok(value) => value,
@@ -321,16 +394,22 @@ pub fn check_update() -> Result<serde_json::Value, AppError> {
     };
     let current = current.trim();
     let installed = desktop_version(current).ok_or_else(|| AppError::Engine("无法读取 Claude 当前版本。".into()))?;
+    let already_bundled = BUNDLED_PAIR.split_once('/').is_some_and(|(desktop, _)| desktop == current);
+    let can_select_bundled = !already_bundled && supports_manual_add(BUNDLED_PAIR)
+        && installed_picker(current) != Some("mixed");
     let unavailable = |_| AppError::Engine("无法读取 Claude 备用源版本清单。".into());
     let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(20)).build().map_err(unavailable)?;
-    let response = client.get("https://update.404token.xyz/__codex_update__/claude/squirrel/latest.json")
-        .send().and_then(|r| r.error_for_status()).map_err(unavailable)?;
+    let response = match client.get("https://update.404token.xyz/__codex_update__/claude/squirrel/latest.json")
+        .send().and_then(|r| r.error_for_status()) {
+        Ok(response) => response,
+        Err(_) => return Ok(json!({"kind":"sourceUnavailable", "currentVersion":current, "canSelectBundledGemini":can_select_bundled})),
+    };
     let pair: Value = serde_json::from_reader(response).map_err(|_| AppError::Engine("Claude 版本清单格式错误。".into()))?;
-    update_offer(current, installed, &pair)
+    update_offer(current, installed, &pair, can_select_bundled)
 }
 
 #[cfg(windows)]
-fn update_offer(current: &str, installed: [u16; 4], pair: &serde_json::Value) -> Result<serde_json::Value, AppError> {
+fn update_offer(current: &str, installed: [u16; 4], pair: &serde_json::Value, can_select_bundled: bool) -> Result<serde_json::Value, AppError> {
     let latest_version = pair["desktop"].as_str().unwrap_or_default();
     let latest = desktop_version(latest_version).ok_or_else(|| AppError::Engine("Claude 版本清单缺少有效的桌面版本。".into()))?;
     let code = pair["code"].as_str().unwrap_or_default();
@@ -342,8 +421,14 @@ fn update_offer(current: &str, installed: [u16; 4], pair: &serde_json::Value) ->
             return Err(AppError::Engine("Claude 备用源缺少完整的桌面与 Code 配对发布信息。".into()));
         }
     }
-    Ok(serde_json::json!({"kind":if latest>installed {"available"} else {"none"}, "currentVersion":current,
-        "latestVersion":latest_version,"codeVersion":code,"expected":format!("{latest_version}/{code}")}))
+    let target = format!("{latest_version}/{code}");
+    if !supports_manual_add(&target) {
+        return Ok(serde_json::json!({"kind":"none","currentVersion":current,"canSelectBundledGemini":can_select_bundled}));
+    }
+    let kind = if latest <= installed { "none" } else { "available" };
+    Ok(serde_json::json!({"kind":kind, "canSelectBundledGemini":can_select_bundled, "currentVersion":current,
+        "targetHasGeminiPicker":true,
+        "latestVersion":latest_version,"codeVersion":code,"expected":target}))
 }
 #[cfg(not(windows))]
 pub fn check_update() -> Result<serde_json::Value, AppError> { Err(AppError::UnsupportedPlatform) }
@@ -351,16 +436,18 @@ pub fn check_update() -> Result<serde_json::Value, AppError> { Err(AppError::Uns
 #[cfg(windows)]
 pub fn update(expected: &str, stage: impl Fn(&str) + Sync) -> Result<bool, AppError> {
     if expected.is_empty() { return Err(AppError::Engine("请先检查 Claude 更新。".into())); }
-    worker_with_update("update", stage, None, Some(expected)).map(|code| code != 13)
+    models::during_selection(|| worker_with_update("update", stage, None, Some(expected))).map(|code| code != 13)
 }
 #[cfg(not(windows))]
 pub fn update(_expected: &str, _stage: impl Fn(&str)) -> Result<bool, AppError> { Err(AppError::UnsupportedPlatform) }
 #[cfg(windows)]
 pub fn open() -> Result<(), AppError> { worker("open", |_| {}).map(|_| ()) }
 #[cfg(windows)]
-pub fn prepare(stage: impl Fn(&str) + Sync) -> Result<(), AppError> { worker("prepare", stage).map(|_| ()) }
+pub fn prepare(stage: impl Fn(&str) + Sync, prefer_bundled: bool) -> Result<(), AppError> {
+    models::during_selection(|| worker_with_update("prepare", stage, None, prefer_bundled.then_some("bundled"))).map(|_| ())
+}
 #[cfg(not(windows))]
-pub fn prepare(_stage: impl Fn(&str)) -> Result<(), AppError> { Err(AppError::UnsupportedPlatform) }
+pub fn prepare(_stage: impl Fn(&str), _prefer_bundled: bool) -> Result<(), AppError> { Err(AppError::UnsupportedPlatform) }
 #[cfg(not(windows))]
 pub fn status() -> Result<&'static str, AppError> { Err(AppError::UnsupportedPlatform) }
 #[cfg(not(windows))]
@@ -372,13 +459,35 @@ mod tests {
 
     #[test]
     fn independent_check_compares_numeric_versions_and_requires_both_assets() {
-        let mut pair = serde_json::json!({"desktop":"6.10.1.0","code":"2.1.4","exe":"a".repeat(64),"archive":"b".repeat(64)});
-        let offer = |v| super::update_offer(v, super::desktop_version(v).unwrap(), &pair);
-        assert_eq!(offer("6.9.1.0").unwrap()["expected"], "6.10.1.0/2.1.4");
-        assert_eq!(offer("6.10.1.0").unwrap()["kind"], "none");
-        assert_eq!(offer("6.11.1.0").unwrap()["kind"], "none");
+        let mut pair = serde_json::json!({"desktop":"6.28899.6.0","code":"2.1.330","exe":"a".repeat(64),"archive":"b".repeat(64)});
+        let offer = |v| super::update_offer(v, super::desktop_version(v).unwrap(), &pair, false);
+        assert_eq!(offer("6.9999.9.0").unwrap()["expected"], super::BUNDLED_PAIR);
+        assert_eq!(offer("6.28899.6.0").unwrap()["kind"], "none");
+        assert_eq!(offer("6.28899.10.0").unwrap()["kind"], "none");
         pair.as_object_mut().unwrap().remove("archive");
-        assert!(super::update_offer("6.9.1.0",[6,9,1,0],&pair).is_err());
+        assert!(super::update_offer("6.9.1.0",[6,9,1,0],&pair,false).is_err());
+    }
+
+    #[test]
+    fn model_management_and_update_use_the_same_exact_pairs() {
+        let offer = |desktop: &str, code: &str| {
+            let pair = serde_json::json!({"desktop":desktop,"code":code,"exe":"a".repeat(64),
+                "archive":"b".repeat(64),"geminiPickerVerified":true});
+            super::update_offer("6.28899.2.0", [6,28899,2,0], &pair, false).unwrap()
+        };
+        assert_eq!(offer("6.28899.6.0","2.1.330")["kind"], "available");
+        for (v,c) in [("6.28899.6.0","2.1.331"),("6.28899.7.0","2.1.330"),("1.4758.0.0","2.1.119")] {
+            let blocked = offer(v,c);
+            assert_eq!(blocked["kind"],"none");
+            assert!(blocked.get("expected").is_none());
+        }
+        let remote = serde_json::json!({"desktop":"6.28899.7.0","code":"2.1.331",
+            "exe":"a".repeat(64),"archive":"b".repeat(64)});
+        let local = super::update_offer("6.28899.2.0",[6,28899,2,0],&remote,true).unwrap();
+        assert_eq!(local["kind"],"none");
+        assert_eq!(local["canSelectBundledGemini"],true);
+        assert!(local.get("expected").is_none());
+        assert!(!super::supports_manual_add("1.4758.0.0/2.1.119"));
     }
 
     #[test]
@@ -409,7 +518,7 @@ mod tests {
             .join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
         let media = std::path::Path::new(r"C:\QA\media");
         for _ in 0..2 {
-            assert_eq!(super::stage_desktop(&ps, media, false, None, &|_| {}).unwrap(), "6.28899.2.0");
+            assert_eq!(super::stage_desktop(&ps, media, false, None, &|_| {}).unwrap(), "6.28899.6.0");
         }
     }
 

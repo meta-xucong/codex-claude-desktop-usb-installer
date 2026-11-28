@@ -4106,39 +4106,73 @@ fn install_usb_entry_overlay(
 /// Windows can deny a directory rename even when an open child allows deletion.
 fn stage_usb_payload(source: &Path, ready: &Path) -> Result<(), EngineError> {
     match fs::rename(source, ready) {
-        Ok(()) => return Ok(()),
-        Err(err) if cfg!(windows) && matches!(err.raw_os_error(), Some(5 | 32)) => {
-            let rg = source.join("resources/rg.exe");
-            if !is_regular_non_reparse_file(&rg)?
-                || !fs::OpenOptions::new().write(true).open(&rg)
-                    .is_err_and(|e| e.raw_os_error() == Some(32))
-            {
-                return rename_portable_dir("stage complete USB payload", source, ready);
-            }
+        Ok(()) => Ok(()),
+        #[cfg(windows)]
+        Err(err) if is_transient_windows_fs_error(&err) => {
+            log::warn!("USB staging directory rename blocked: {err}; staging its entries separately");
+            stage_blocked_usb_directory(source, ready)
         }
-        Err(err) => return Err(io_err("stage complete USB payload", err)),
+        Err(err) => Err(io_err("stage complete USB payload", err)),
     }
+}
 
-    // Only rg needs another copy. Move its siblings on the same volume. If
-    // this is interrupted, both trees are still in the Extracting transaction.
-    let resources = Path::new("resources");
-    let rg = resources.join("rg.exe");
+#[cfg(windows)]
+fn stage_blocked_usb_directory(source: &Path, ready: &Path) -> Result<(), EngineError> {
+    use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+    // Both directories belong to this Extracting transaction. Never merge
+    // with an existing destination or publish the partly transferred tree.
     fs::create_dir(ready)
-        .and_then(|()| fs::create_dir(ready.join(resources)))
-        .map_err(|e| io_err("create unlocked USB staging tree", e))?;
-    for parent in [Path::new(""), resources] {
-        let names = fs::read_dir(source.join(parent))
-            .and_then(|entries| entries.map(|entry| entry.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>())
-            .map_err(|e| io_err("list USB staging tree", e))?;
-        for name in names {
-            let relative = parent.join(name);
-            if relative != resources && relative != rg {
-                rename_portable_dir("move USB staging entry", &source.join(&relative), &ready.join(relative))?;
+        .map_err(|e| io_err(&format!("create USB staging directory {}", ready.display()), e))?;
+    let entries = fs::read_dir(source)
+        .and_then(|entries| entries.map(|entry| entry.map(|e| e.file_name())).collect::<io::Result<Vec<_>>>())
+        .map_err(|e| io_err(&format!("list USB staging directory {}", source.display()), e))?;
+    for name in entries {
+        let from = source.join(&name);
+        let to = ready.join(name);
+        let failure = |err| io_err(&format!("stage USB entry {}", from.display()), err);
+        let meta = fs::symlink_metadata(&from).map_err(failure)?;
+        if has_windows_reparse_attribute(meta.file_attributes()) || !(meta.is_dir() || meta.is_file()) {
+            // Move the entry itself. Never follow a link to copy its contents.
+            fs::rename(&from, &to).map_err(failure)?;
+        } else if meta.is_dir() {
+            match fs::rename(&from, &to) {
+                Ok(()) => (),
+                Err(e) if is_transient_windows_fs_error(&e) => {
+                    stage_blocked_usb_directory(&from, &to)?;
+                }
+                Err(e) => return Err(failure(e)),
+            }
+        } else {
+            // A delete-sharing reader permits a file rename, but its open
+            // handle would follow the file and block the final directory swap.
+            // Hold this read handle through the move to exclude such readers.
+            let moved = fs::OpenOptions::new()
+                .read(true)
+                .share_mode(FILE_SHARE_DELETE)
+                .open(&from)
+                .and_then(|_held| fs::rename(&from, &to));
+            match moved {
+                Ok(()) => (),
+                Err(e) if is_transient_windows_fs_error(&e) => {
+                    log::info!("copying blocked USB staging file {}", from.display());
+                    filesystem_operation_with_retry(
+                        "copy blocked USB staging file", &from, Some(&to),
+                        || {
+                            let _stable_source = fs::OpenOptions::new()
+                                .read(true)
+                                .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                                .open(&from)?;
+                            fs::copy(&from, &to).map(|_| ())
+                        },
+                        std::thread::sleep,
+                    ).map_err(failure)?;
+                }
+                Err(e) => return Err(failure(e)),
             }
         }
     }
-    fs::copy(source.join(&rg), ready.join(&rg)).map_err(|e| io_err("stage completed rg.exe", e))?;
-    log::info!("USB staging retained the open rg.exe and prepared a separate copy for commit");
     Ok(())
 }
 
@@ -5681,7 +5715,19 @@ fn remove_user_data_path(
     recover: Option<fn(&Path) -> Result<(), String>>,
 ) -> Result<bool, EngineError> {
     validate_cleanup_path(path)?;
-    match remove_path_with_retry("purge user data", path) {
+    let removal = if recover.is_some() {
+        // A USB bundle can resolve and retry the actual blocked entry. Do not
+        // repeatedly scan the entire profile before handing it that work.
+        match fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => fs::remove_dir_all(path).map(|_| true),
+            Ok(_) => fs::remove_file(path).map(|_| true),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    } else {
+        remove_path_with_retry("purge user data", path)
+    };
+    match removal {
         Ok(removed) => Ok(removed),
         Err(error) => {
             let detail = format!("清理用户目录 {} 失败：{error}", path.display());
@@ -5718,6 +5764,7 @@ pub fn purge_codex_user_data_with_recovery(
     }
 
     let mut removed_any = false;
+    let mut busy_path = None;
     for path in paths {
         match fs::symlink_metadata(&path) {
             Ok(_) => {}
@@ -5730,11 +5777,19 @@ pub fn purge_codex_user_data_with_recovery(
             }
         }
         log::warn!("purging Codex user data path={}", path.display());
-        if remove_user_data_path(&path, recover)? {
-            removed_any = true;
-            notes.push(format!("Removed Codex user data: {}", path.display()));
+        match remove_user_data_path(&path, recover) {
+            Ok(true) => {
+                removed_any = true;
+                notes.push(format!("Removed Codex user data: {}", path.display()));
+            }
+            Ok(false) => {}
+            Err(error) if recover.is_some() && error.to_string().contains("0xc0000043") => {
+                busy_path.get_or_insert(error);
+            }
+            Err(error) => return Err(error),
         }
     }
+    if let Some(error) = busy_path { return Err(error); }
     // A scanner or another process can recreate a profile directory after its
     // removal. Verify the complete set once more before telling the caller
     // that the destructive purge finished.
@@ -8118,6 +8173,88 @@ mod tests {
         zip.finish().unwrap();
         fs::remove_dir_all(compatible).unwrap();
         official_entry
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn usb_staging_commits_with_multiple_readers_and_preserves_the_fast_path() {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE};
+
+        let root = temp_test_dir("usb-staging-multiple-readers");
+        let source = root.join("assembling");
+        let ready = root.join("payload");
+        fs::create_dir_all(source.join("resources/nested")).unwrap();
+        fs::create_dir_all(source.join("locales/empty")).unwrap();
+        fs::write(source.join("locales/example.pak"), b"movable directory").unwrap();
+        fs::write(source.join("resources/rg.exe"), b"movable file").unwrap();
+        let top = source.join("icudtl.dat");
+        let nested = source.join("resources/nested/reader.dat");
+        fs::write(&top, b"delete-sharing reader").unwrap();
+        fs::write(&nested, b"reader denies deletion").unwrap();
+        let shared = fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).open(&top).unwrap();
+        let strict = fs::OpenOptions::new().read(true)
+            .share_mode(FILE_SHARE_READ).open(&nested).unwrap();
+        assert!(is_transient_windows_fs_error(&fs::rename(&source, &ready).unwrap_err()));
+        assert!(fs::OpenOptions::new().write(true).open(source.join("resources/rg.exe")).is_ok());
+
+        stage_usb_payload(&source, &ready).unwrap();
+        let live = root.join("Codex");
+        fs::rename(&ready, &live).unwrap();
+        assert_eq!(fs::read(live.join("icudtl.dat")).unwrap(), b"delete-sharing reader");
+        assert_eq!(fs::read(live.join("resources/nested/reader.dat")).unwrap(), b"reader denies deletion");
+        assert_eq!(fs::read(live.join("resources/rg.exe")).unwrap(), b"movable file");
+        assert!(live.join("locales/empty").is_dir());
+        assert!(top.is_file() && nested.is_file());
+        assert!(!source.join("locales").exists() && !source.join("resources/rg.exe").exists());
+        drop((shared, strict));
+
+        let clean = root.join("clean-payload");
+        stage_usb_payload(&live, &clean).unwrap();
+        assert!(!live.exists() && clean.join("icudtl.dat").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn usb_staging_unreadable_file_reports_entry_and_allows_a_fresh_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = temp_test_dir("usb-staging-retry");
+        let live = root.join("Codex");
+        fs::create_dir(&live).unwrap();
+        fs::write(live.join("old"), b"previous installation").unwrap();
+        let source = root.join("assembling");
+        fs::create_dir(&source).unwrap();
+        let file = source.join("locked.pak");
+        fs::write(&file, b"new payload").unwrap();
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let err = stage_usb_payload(&source, &root.join("failed-payload")).unwrap_err();
+        assert!(err.to_string().contains("locked.pak"), "{err}");
+        assert_eq!(fs::read(live.join("old")).unwrap(), b"previous installation");
+        drop(held);
+        let ready = root.join("fresh-payload");
+        stage_usb_payload(&source, &ready).unwrap();
+        assert_eq!(fs::read(ready.join("locked.pak")).unwrap(), b"new payload");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn usb_staging_does_not_publish_a_file_still_open_for_writing() {
+        let root = temp_test_dir("usb-staging-active-writer");
+        let source = root.join("assembling");
+        fs::create_dir(&source).unwrap();
+        let file = source.join("changing.dat");
+        fs::write(&file, b"unfinished").unwrap();
+        let held = fs::OpenOptions::new().write(true).open(&file).unwrap();
+        let ready = root.join("payload");
+        let error = stage_usb_payload(&source, &ready).unwrap_err();
+        assert!(error.to_string().contains("changing.dat"), "{error}");
+        assert!(!ready.join("changing.dat").exists());
+        drop(held);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]

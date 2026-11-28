@@ -69,7 +69,6 @@ const CAPABILITY_INSTALL_PROGRESS_KEYS = {
   "pack.finalize": "offline.installActivity.pack.finalize",
 } as const;
 
-const USB_GUARD_STARTUP_FAST_POLL_LIMIT = 60;
 const HOST_PROGRESS_KEYS = {
   check: "offline.host.check", capabilities: "offline.host.capabilities",
   account: "offline.host.account", verify: "offline.host.verify",
@@ -82,7 +81,6 @@ const CLAUDE_STAGE_KEYS = {
   skills: "dual.stage.skills", connections: "dual.stage.connections",
   finalize: "dual.stage.finalize", complete: "dual.stage.complete",
 } as const;
-const USB_GUARD_STARTUP_FAST_POLL_MS = 250;
 const USB_GUARD_NORMAL_POLL_MS = 1_000;
 
 const DEFAULT_CAPABILITY_PACK_OPTIONS: CapabilityPackInstallOptions = {
@@ -338,6 +336,7 @@ function usbInstallBlockedByExistingCodex(
   guard: UsbGuardStatus | null,
 ): boolean {
   if (!status) return false;
+  if (status.installed?.source === "portable" && guard && !guard.bundlePath) return false;
   // On a fresh launch win_status can be read before the USB watchdog has
   // re-established its lease.  A stale `external` classification must not
   // hide a portable tree that is visibly inside the current verified bundle.
@@ -357,6 +356,7 @@ function configNeedsAttention(report: CapabilityPackReport): boolean {
 function usbGuardLabel(status: string, t: TFn): string {
   switch (status) {
     case "authorized": return t("offline.usbGuard.authorized");
+    case "restricted": return t("offline.usbGuard.restricted");
     case "grace": return t("offline.usbGuard.grace");
     case "missing": return t("offline.usbGuard.missing");
     case "mismatch": return t("offline.usbGuard.mismatch");
@@ -438,7 +438,6 @@ export function OfflineHome({
   const updateTitleId = useId();
   const updateBodyId = useId();
   const loadGeneration = useRef(0);
-  const usbGuardStartupPolls = useRef(0);
   const progressScopeRef = useRef<HTMLDivElement | null>(null);
   const usbGuardWasReady = useRef(false);
   const skipHostStatusAfterLaunch = useRef(false);
@@ -691,7 +690,7 @@ export function OfflineHome({
       // Refresh once after the expensive payload probe so the action gates use
       // a live authorization result instead of the stale startup snapshot.
       let settledUsbGuard = nextUsbGuard;
-      if (!nextUsbGuardResult.failed) {
+      if (!nextUsbGuardResult.failed && !useManifestVersion) {
         try {
           settledUsbGuard = await managerApi.usbGuardStatus();
           if (loadGeneration.current !== generation) return;
@@ -748,11 +747,8 @@ export function OfflineHome({
 
   const usbGuardStatus = usbGuard?.status;
 
-  // The helper writes a fresh status roughly once per second. While the
-  // startup integrity worker is active, use a short-lived fast poll so the
-  // controls unlock immediately after authorization becomes live. The normal
-  // one-second cadence remains the long-lived fallback and keeps the visible
-  // countdown useful without adding a WebSocket or privileged service.
+  // Wake immediately on startup completion. The regular watchdog poll also
+  // handles a missed event, late subscription and the unplug countdown.
   useEffect(() => {
     // The modal owns a long, scrollable form. The watchdog countdown is not
     // useful while it is open, and updating it would needlessly re-render the
@@ -760,10 +756,11 @@ export function OfflineHome({
     if (componentsOpen || (!usbGuardStatus && !usbGuardQueryFailed)) return;
     let active = true;
     let timer: number | null = null;
-    if (usbGuardStatus && usbGuardStatus !== "starting") {
-      usbGuardStartupPolls.current = 0;
-    }
+    let polling = false;
     const poll = () => {
+      if (!active || polling) return;
+      if (timer !== null) window.clearTimeout(timer);
+      polling = true;
       void managerApi
         .usbGuardStatus()
         .then(async (next) => {
@@ -771,7 +768,7 @@ export function OfflineHome({
           const ready = codexReadyOnAuthorizedUsb(next);
           const becameReady = ready && !usbGuardWasReady.current;
           usbGuardWasReady.current = ready;
-          if (becameReady && (payload || status?.usbPayloadVersion)) {
+          if (becameReady) {
             try {
               const nextStatus = await managerApi.winStatus();
               if (!active) return;
@@ -787,32 +784,25 @@ export function OfflineHome({
           }
           setUsbGuard(next);
           setUsbGuardQueryFailed(false);
-          if (usbGuardStartupPending(next)) {
-            usbGuardStartupPolls.current += 1;
-          } else {
-            usbGuardStartupPolls.current = 0;
-          }
-          const fastPoll =
-            usbGuardStartupPending(next) &&
-            usbGuardStartupPolls.current <= USB_GUARD_STARTUP_FAST_POLL_LIMIT;
-          timer = window.setTimeout(
-            poll,
-            fastPoll ? USB_GUARD_STARTUP_FAST_POLL_MS : USB_GUARD_NORMAL_POLL_MS,
-          );
+
         })
         .catch(() => {
           if (!active) return;
           usbGuardWasReady.current = false;
           setUsbGuardQueryFailed(true);
-          timer = window.setTimeout(poll, USB_GUARD_NORMAL_POLL_MS);
+        })
+        .finally(() => {
+          polling = false;
+          if (active) timer = window.setTimeout(poll, USB_GUARD_NORMAL_POLL_MS);
         });
     };
-    timer = window.setTimeout(
-      poll,
-      usbGuardStatus === "starting" ? 0 : USB_GUARD_NORMAL_POLL_MS,
-    );
+    const subscription = usbGuardStatus === "starting"
+      ? listen("usb-guard://initialized", poll).catch(() => undefined)
+      : undefined;
+    timer = window.setTimeout(poll, usbGuardStatus === "starting" ? 0 : USB_GUARD_NORMAL_POLL_MS);
     return () => {
       active = false;
+      void subscription?.then((stop) => stop?.());
       if (timer !== null) window.clearTimeout(timer);
     };
   }, [componentsOpen, payload, status?.usbPayloadVersion, usbGuardQueryFailed, usbGuardStatus]);
@@ -1189,17 +1179,28 @@ export function OfflineHome({
       kind: "failed" as const, message: resolveFailure(cause, t).message,
     })).then(result => { if (generation === checkingGeneration.current) setClaudeResult(result); });
   }, [t]);
-  const applyClaudeUpdate = async () => {
-    if (busyAction || claudeResult?.kind !== "available") return;
-    setBusyAction("claudeUpdate");
+  const applyClaudeUpdate = async (useBundled = false) => {
+    if (busyAction || !claudeResult || claudeResult.kind === "failed") return;
+    if (useBundled ? !claudeResult.canSelectBundledGemini : (claudeResult.kind !== "available" && claudeResult.kind !== "recover")) return;
+    setBusyAction(useBundled ? "claude" : "claudeUpdate");
     setClaudeUpdateStage("manifest");
     setClaudeUpdateFailure(null);
     const generation = checkingGeneration.current;
     try {
-      const changed = await managerApi.usbClaudeUpdate(claudeResult.expected);
+      const recovering = claudeResult.kind === "recover";
+      let changed = true;
+      if (useBundled) await managerApi.usbClaudePrepare(true);
+      else changed = await managerApi.usbClaudeUpdate(claudeResult.kind === "available" ? claudeResult.expected : "recover");
       if (generation !== checkingGeneration.current) return;
-      setClaudeResult({kind: "none"});
-      setNotice(t(changed ? "claude.updated" : "claude.current"));
+      setNotice(t(useBundled ? "claude.bundledSelected" : changed ? "claude.updated" : "claude.current"));
+      setClaudeSetupRevision(value => value + 1);
+      if (recovering || useBundled) {
+        const next = await managerApi.usbClaudeCheckUpdate().catch(cause => ({kind:"failed" as const, message:resolveFailure(cause,t).message}));
+        if (generation !== checkingGeneration.current) return;
+        setClaudeResult(next);
+      } else if (claudeResult.kind === "available") {
+        setClaudeResult({kind: "none", canSelectBundledGemini: claudeResult.targetHasGeminiPicker === false});
+      }
     } catch (cause) {
       if (generation === checkingGeneration.current) setClaudeUpdateFailure(resolveFailure(cause, t, {sanitizeDetail: true}));
     } finally {
@@ -1416,6 +1417,7 @@ export function OfflineHome({
           : "unavailable";
   const usbGuardIsStarting = usbGuardStartupPending(usbGuard);
   const usbGuardStartupFailed = usbGuard?.status === "initialization-failed";
+  const localIntegrityFailure = usbGuard?.status === "restricted" && usbGuard.revocationState === "local_invalid";
   const currentUsbInstalled = currentUsbInstallMatchesPayload(status, usbGuard, payload?.codexDesktopVersion ?? status?.usbPayloadVersion);
   const showInstalled = !usbGuardQueryFailed && currentUsbInstalled;
   const versionUnavailable = codexReady && currentUsbVersionUnavailable(status, usbGuard);
@@ -1451,20 +1453,17 @@ export function OfflineHome({
   const componentsPending = hostStatus?.accountReady && !hostStatus.capabilitiesReady || claudeState === "components-pending";
   const displayInstalled = codexReady ? installed : null;
   const startupReadinessPending =
-    !usbGuardStartupFailed && (payloadLoading || phase === "loading" || usbGuardIsStarting);
-  const disabled =
-    claudeReattached ||
-    busyAction !== null ||
-    startupReadinessPending ||
-    phase === "staging" ||
-    phase === "installing";
+    !usbGuardStartupFailed && !localIntegrityFailure && (payloadLoading || phase === "loading" || usbGuardIsStarting);
+  const desktopBusy = claudeReattached || busyAction !== null || phase === "loading" ||
+    usbGuardIsStarting || phase === "staging" || phase === "installing";
+  const disabled = desktopBusy || startupReadinessPending;
   const payloadBytesDone = payloadUpdateProgress?.bytesDone ?? 0;
   const claudeAction = dualEdition && codexReady && !hostInitializing
     ? <ClaudeDesktopAction onState={setClaudeState} key={[usbGuard?.bundlePath, claudeSetupRevision].join("|")}
-        launchOnly={!showInstalled || !hostStatus?.accountReady}
+        launchOnly={payloadLoading || !showInstalled || !hostStatus?.accountReady}
         observing={claudeReattached || busyAction === "claudeUpdate" || componentsOpen}
         updating={busyAction === "claudeUpdate"}
-        disabled={disabled} busy={busyAction === "claude"}
+        disabled={desktopBusy} busy={busyAction === "claude"}
         progress={busyAction === "claude" && dualStep && installActivity ? `${dualStep}/4 · ${installActivity}` : null}
         onBusy={(active) => {
           setBusyAction(active ? "claude" : null);
@@ -1502,7 +1501,9 @@ export function OfflineHome({
   const guardNeedsAttention = Boolean(
     usbGuard && usbGuard.status !== "authorized" && usbGuard.status !== "disabled",
   );
-  const unifiedNotice = failure
+  const unifiedNotice = localIntegrityFailure
+    ? usbGuard.codexBlockReason || usbGuard.message || t("offline.checkFailed")
+    : failure
     ? null
     : usbGuardStartupFailed
       ? usbGuard?.message
@@ -1514,7 +1515,7 @@ export function OfflineHome({
         : guardNeedsAttention
           ? usbGuard?.message || usbGuardLabel(usbGuard?.status ?? "", t)
           : null);
-  const unifiedNoticeTone = usbGuardStartupFailed ? "err" : guardNeedsAttention && !notice ? "warn" : "info";
+  const unifiedNoticeTone = usbGuardStartupFailed || localIntegrityFailure ? "err" : guardNeedsAttention && !notice ? "warn" : "info";
   const visibleCcswitchInjectionIssue = showInstalled && !hostStatus?.conflict ? ccswitchInjectionIssue : null;
   const ccswitchIssueRetryable =
     visibleCcswitchInjectionIssue === "failed" ||
@@ -1601,7 +1602,7 @@ export function OfflineHome({
         </button>
       </TopBar>
       <div className="scroll">
-        {failure ? <FailureBanner failure={failure} context={notice} /> : null}
+        {failure && !localIntegrityFailure ? <FailureBanner failure={failure} context={notice} /> : null}
         {visibleCcswitchInjectionIssue && !failure ? (
           <StatusBanner
             tone="err"
@@ -1705,7 +1706,7 @@ export function OfflineHome({
               <Ring icon="loader" spin />
               <div className="headline">{t("offline.checking")}</div>
             </>
-          ) : usbGuardStartupFailed || phase === "error" ? (
+          ) : usbGuardStartupFailed || localIntegrityFailure || phase === "error" ? (
             <>
               <Ring icon="alert" variant="danger" />
               <div className="headline">{t(usbGuardStartupFailed ? "offline.usbGuard.initializationFailed" : "offline.checkFailed")}</div>
@@ -1724,7 +1725,7 @@ export function OfflineHome({
               {hostPending ? <div className="sub" role="status">{hostStatus.message}</div> : null}
               <div className="microcue">{payload?.hashVerified ? <><Icon name="shield" />{t("offline.hashVerified")}</> : displayInstalled?.version}</div>
             </>
-          ) : usbInstallBlockedByExistingCodex(status, usbGuard) ? (
+          ) : !localIntegrityFailure && usbInstallBlockedByExistingCodex(status, usbGuard) ? (
             <>
               <Ring icon="shield" variant="amber" />
               <div className="headline">{t("home.external.title")}</div>
@@ -1788,7 +1789,7 @@ export function OfflineHome({
         <div className="actions">
           {phase === "error" ? null : showInstalled ? (
             <>
-              <button className="btn primary big" onClick={() => dualEdition && hostPending ? void install("install") : void launch()} disabled={disabled || hostStatus === null}>
+              <button className="btn primary big" onClick={() => dualEdition && hostPending ? void install("install") : void launch()} disabled={desktopBusy || hostStatus === null || (hostPending && payloadLoading)}>
                 {busyAction === "launch" ? <Icon name="loader" className="spinicon" /> : <CodexGlyph />}
                 {busyAction === "launch" ? t("offline.launching") : dualEdition && hostPending ? t("dual.setup") : t("offline.launch")}
               </button>
@@ -1807,7 +1808,7 @@ export function OfflineHome({
               </button>
               {onOpenUninstall ? (
                 <button className="btn ghost danger" onClick={onOpenUninstall} disabled={disabled}>
-                  <Icon name="trash" />{t("offline.uninstallBundle")}
+                  <Icon name="trash" />{t(dualEdition ? "dual.uninstallApps" : "offline.uninstallBundle")}
                 </button>
               ) : null}
             </>
@@ -1815,7 +1816,7 @@ export function OfflineHome({
             <button className="btn primary big" onClick={() => void recheckVersion()} disabled={disabled}>
               <Icon name="refresh" />{t(checkingExistingInstall ? "offline.checkingVersion" : "offline.recheckVersion")}
             </button>
-          ) : usbInstallBlockedByExistingCodex(status, usbGuard) ? (
+          ) : !localIntegrityFailure && usbInstallBlockedByExistingCodex(status, usbGuard) ? (
             <>
               <div className="status-copy">
                 {status?.status === "external"
@@ -1872,7 +1873,7 @@ export function OfflineHome({
           </div>}
           {!showInstalled && onOpenUninstall ? (
             <button className="btn ghost danger" onClick={onOpenUninstall} disabled={disabled}>
-              <Icon name="trash" />{t("offline.uninstallBundle")}
+              <Icon name="trash" />{t(dualEdition ? "dual.uninstallApps" : "offline.uninstallBundle")}
             </button>
           ) : null}
         </div>
@@ -1969,14 +1970,18 @@ export function OfflineHome({
               onClick={() => void applyCodexPayload(codexResult.info)}>{t("dual.updateOnlyCodex")}</button>}
           </div>
           <div className="row"><div className="rtext"><strong>Claude</strong>
-            <div className="sub" role="status">{busyAction === "claudeUpdate" ? updateActivity : !claudeResult ? t("offline.updateChecking") :
+            <div className="sub" role="status">{busyAction === "claude" ? t("claude.selectingBundled") : busyAction === "claudeUpdate" ? updateActivity : !claudeResult ? t("offline.updateChecking") :
               claudeResult.kind === "available" ? claudeResult.currentVersion + " → " + claudeResult.latestVersion + " · Code " + claudeResult.codeVersion :
+              claudeResult.kind === "pinned" ? t("claude.compatibleUpdatePending", {current: claudeResult.currentVersion, latest: claudeResult.latestVersion, code: claudeResult.codeVersion}) :
+              claudeResult.kind === "sourceUnavailable" ? t("claude.sourceUnavailable") :
               claudeResult.kind === "failed" ? claudeResult.message :
               t(claudeResult.kind === "none" ? "claude.current" : claudeResult.kind === "recover" ? "claude.recover" : "dual.claudeNotInstalled")}</div>
             {claudeUpdateFailure && <div role="alert" className="sub">{claudeUpdateFailure.detail || claudeUpdateFailure.message}</div>}</div>
-            {claudeResult?.kind === "available" && <button className="btn primary" disabled={!!busyAction}
-              onClick={() => void applyClaudeUpdate()}>{t(busyAction === "claudeUpdate" ? "dual.updatingClaude" : claudeUpdateFailure ? "skillRepo.retry" : "dual.updateOnlyClaude")}</button>}
+            {(claudeResult?.kind === "available" || claudeResult?.kind === "recover") && <button className="btn primary" disabled={!!busyAction}
+              onClick={() => void applyClaudeUpdate()}>{t(busyAction === "claudeUpdate" ? "dual.updatingClaude" : claudeUpdateFailure ? "skillRepo.retry" : claudeResult.kind === "recover" ? "claude.recover" : "dual.updateOnlyClaude")}</button>}
           </div>
+          {claudeResult && claudeResult.kind !== "failed" && claudeResult.canSelectBundledGemini &&
+            <button className="btn ghost" disabled={!!busyAction} onClick={() => void applyClaudeUpdate(true)}>{t("claude.selectBundled")}</button>}
         </div>
         <button className="btn ghost" disabled={!!busyAction} onClick={() => setUpdatesOpen(false)}>{t("nav.close")}</button>
       </Sheet>

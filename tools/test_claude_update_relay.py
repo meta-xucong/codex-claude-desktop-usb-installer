@@ -34,6 +34,18 @@ class PairedReleaseTest(unittest.TestCase):
                  patch.object(sync.urllib.request, "urlopen", side_effect=download), \
                  patch.object(sync, "squirrel_code", return_value=("2.1.328",archive,len(code))) as pairing:
                 previous = sync.publish_squirrel(export, release("6.28899.2.0"))
+                with self.assertRaisesRegex(ValueError, "cannot change its Code runtime"):
+                    sync.publish_squirrel(export, dict(previous, code="2.1.999"))
+                receipt = export/"squirrel-gemini-verified.json"
+                receipt.write_text(json.dumps(dict(previous,archive="0"*64)))
+                self.assertEqual(sync.publish_squirrel(export, previous), previous)
+                receipt.write_text(json.dumps(previous))
+                approved = sync.publish_squirrel(export, previous)
+                self.assertIs(approved["geminiPickerVerified"], True)
+                self.assertEqual(json.loads((export/"squirrel/latest.json").read_text()),approved)
+                self.assertNotIn("geminiPickerVerified",json.loads((export/"squirrel"/previous["desktop"]/"release.json").read_text()))
+                receipt.unlink()
+                self.assertEqual(sync.publish_squirrel(export, previous), previous)
                 next_pair = release("6.28899.6.0")
                 pairing.return_value = ("2.1.330",archive,len(code))
                 with self.assertRaises(ValueError):

@@ -76,6 +76,208 @@ class JointSetup(unittest.TestCase):
         self.assertEqual((self.source / "demo/SKILL.md").read_bytes(), b"updated")
         self.assertEqual(agent.read_text(), "personal change")
 
+    def test_explicit_effort_recheck_changes_only_selected_fields(self):
+        wire = "local-extra-fixture/claude-sonnet-5-5"
+        native = {"name":"claude-opus-5-5","labelOverride":"My Opus"}
+        other = {"name":"local-extra-other/claude-sonnet-5-5","maxEffort":"low"}
+        row = {"name":wire,"labelOverride":"My Kimi","supports1m":True}
+        data = {"inferenceModels":[native, row, other],"locale":"zh-CN","modelDiscoveryEnabled":False}
+        shared.save(self.profile, data)
+        for cap in ("high","medium",None):
+            fields = {"behavesAs":"claude-sonnet-5-5","maxEffort":cap} if cap else None
+            shared.manage_models(self.profile, self.state, {"operation":"pickerOptions","options":{wire:fields}})
+            expected = dict(data, inferenceModels=[native, dict(row, **(fields or {})), other])
+            self.assertEqual(shared.read_json(self.profile), expected)
+        shared.manage_models(self.profile,self.state,{"operation":"nativeOnly","directory":[native]})
+        self.assertEqual(shared.read_json(self.profile),dict(data, inferenceModels=[native]))
+
+    def test_mixed_picker_append_reopen_and_reset_preserve_native_default(self):
+        endpoint = "inferenceGatewayBaseUrl"
+        native = [{"name": f"claude-{family}-5-5", "labelOverride": label}
+                  for family, label in (("opus", "My Opus"), ("haiku", "Haiku"), ("sonnet", "Sonnet"))]
+        profile = {endpoint: "https://404token.xyz", "inferenceModels": native,
+                   "inferenceCredentialHelper":"original.ps1", "other": {"keep": True}}
+        shared.save(self.profile, profile)
+        wire = "local-extra/claude-sonnet-5-5"
+        extra = {"name": wire, "labelOverride": "Gemini 4 Neon"}
+        request = {"operation":"add","model":wire,"entry":extra, "relayUrl":"http://127.0.0.1:18443", "relayHelper":"local.exe"}
+        shared.manage_models(self.profile, self.state, request)
+        reopened = shared.read_json(self.profile)
+        self.assertEqual(reopened, dict(profile, inferenceGatewayBaseUrl=request["relayUrl"],
+                                        inferenceCredentialHelper="local.exe", inferenceModels=native+[extra]))
+        before = self.profile.read_bytes()
+        shared.manage_models(self.profile, self.state, request)
+        self.assertEqual(before, self.profile.read_bytes())
+        shared.manage_models(self.profile, self.state, {"operation":"reset"})
+        self.assertEqual(shared.read_json(self.profile), profile)
+        legacy = dict(profile, inferenceModels=["gemini-4-neon"] + native)
+        shared.save(self.profile, legacy)
+        shared.manage_models(self.profile, self.state, dict(request, replaceLegacyId="gemini-4-neon"))
+        self.assertEqual(shared.read_json(self.profile)["inferenceModels"], [extra]+native)
+        shared.manage_models(self.profile, self.state, {"operation":"reset"})
+        self.assertEqual(shared.read_json(self.profile), legacy)
+
+        shared.save(self.profile, profile)
+        custom = {"name": "local-extra-6b696d692d6b322e35/claude-sonnet-5-5", "labelOverride": "kimi-k2.5"}
+        shared.manage_models(self.profile, self.state, dict(request, model=custom["name"], entry=custom))
+        personal = shared.read_json(self.profile)
+        personal["inferenceModels"] = [custom] + native
+        shared.save(self.profile, personal)
+        shared.manage_models(self.profile, self.state, {"operation":"reset"})
+        self.assertEqual(shared.read_json(self.profile), personal)
+
+    def test_upgrade_raw_models_then_resume_or_roll_back_with_original_default(self):
+        import venv
+        venv.EnvBuilder().create(self.kit / "runtime/python-env")
+        source = ROOT / "src-tauri/src/app"
+        # Exercise the shipped selection, journal, sync and Python writer. Only
+        # the physical desktop switch and one injected write failure are simulated.
+        script = r"""
+$ErrorActionPreference='Stop'
+$ast=[Management.Automation.Language.Parser]::ParseFile($env:QA_SOURCE,[ref]$null,[ref]$null)
+foreach($f in $ast.EndBlock.Statements | Where-Object Name -in 'CompleteSelection','PutText','SetDesktopHelper','ReadJson','SyncShared','SyncForDesktop','TestPickerTarget'){
+    . ([scriptblock]::Create($f.Extent.Text))
+}
+$write=(Get-Command PutText).ScriptBlock
+$base=$env:QA_BASE
+$journal=Join-Path $base 'desktop-pending.json'
+$selection=Join-Path $base 'desktop-version'
+$profilePath=Join-Path $base 'profile.json'
+$record=Join-Path $base 'connection.json'
+$helper=Join-Path $base 'script.ps1'
+$nativeHelper=Join-Path $base 'helper.exe'
+$runtime=$base
+function PutText($path,$text){
+    if ($path -eq $selection -and $text -ceq '6.28899.6.0'){
+        if ($env:QA_MODE -ceq 'interrupt'){exit 89}
+        if ($env:QA_MODE -ceq 'fail'){throw 'write failed after model commit'}
+    }
+    & $write $path $text
+}
+function SelectDesktop($version){$script:exe=$version;$script:classic=$version -ceq '1.4758.0.0';$script:selectedPair=$version+'/'+$(if($classic){'2.1.119'}else{'2.1.330'})}
+function FindClassicGit {'fixture'}
+function OtherDesktopRunning {$false}
+function RuntimeReady {$true}
+function WaitForDesktop($path,[switch]$seed){}
+function SyncForDesktop($kind){}
+CompleteSelection (ReadJson $journal)
+"""
+        native_exe = str(self.base / "helper.exe")
+        Path(native_exe).touch()
+        shared.save(self.base / "connection.json", {"credentialHostVersion":2, "modelRelayHelperVersion":1})
+        driver = self.base / "driver.ps1"
+        driver.write_text(script, encoding="utf-8-sig")
+        preferred = {"name":"gemini-4-neon","labelOverride":"My Neon"}
+        native = "claude-opus-5-5"
+        profile = {"inferenceModels":[preferred,native], "inferenceGatewayBaseUrl":"https://404token.xyz",
+                   "inferenceCredentialHelper":native_exe, "personal":7}
+        model = "glm-5.3-flash"
+        receipt = self.base / "shared/models.json"
+        journal = self.base / "desktop-pending.json"
+        selection = self.base / "desktop-version"
+        request = {"operation":"migrate","entries":{"gemini-4-neon":"local-extra/claude-sonnet-5-5",
+                   model:"local-extra/claude-opus-5-5"},"relayUrl":"http://127.0.0.1:18443"}
+        env = {**os.environ, "QA_SOURCE":str(source/"claude_desktop.ps1"),"QA_BASE":str(self.base),
+               "CAM_CLAUDE_CODEX_HOME":str(self.home),"CAM_CLAUDE_SHARED":(source/"claude_shared.py").read_text("utf8"),
+               "CAM_CLAUDE_PICKER_PAIRS":(source/"claude_picker_pairs.json").read_text("utf8")}
+        shell = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+        def run(mode, payload):
+            result = subprocess.run([shell,"-NoProfile","-ExecutionPolicy","RemoteSigned","-File",driver],env=dict(env,QA_MODE=mode,CAM_CLAUDE_MODEL_REQUEST=payload),capture_output=True)
+            return result.returncode
+        for mode in ("fail", "interrupt"):
+            shared.save(self.profile,profile)
+            shared.manage_models(self.profile, self.base/"shared", {"operation":"add","model":model,"entry":model})
+            old_profile, old_receipt = shared.read_json(self.profile), shared.read_json(receipt)
+            selection.write_text("1.4758.0.0")
+            shared.save(journal,{"from":"1.4758.0.0","to":"6.28899.6.0"})
+            self.assertEqual(run(mode, ""),55)
+            self.assertEqual(shared.read_json(self.profile),old_profile)
+            self.assertEqual(run(mode,json.dumps(request)),35 if mode=="fail" else 89)
+            if mode == "fail":
+                self.assertEqual(shared.read_json(self.profile),old_profile)
+                self.assertEqual(shared.read_json(receipt),old_receipt)
+                self.assertEqual(selection.read_text(),"1.4758.0.0")
+            else:
+                self.assertEqual(run("resume",""),0)
+                self.assertEqual(selection.read_text(),"6.28899.6.0")
+                result = shared.read_json(self.profile)
+                expected_preferred = dict(preferred, name=request["entries"][preferred["name"]])
+                self.assertEqual(result["inferenceModels"],[expected_preferred,native,{"name":request["entries"][model],"labelOverride":model}])
+                self.assertEqual(result["inferenceCredentialHelper"],native_exe)
+                self.assertEqual(result["inferenceGatewayBaseUrl"],request["relayUrl"])
+                self.assertEqual(result["personal"],7)
+                shared.manage_models(self.profile,self.base/"shared",{"operation":"reset"})
+                self.assertEqual(shared.read_json(self.profile)["inferenceModels"],[expected_preferred,native])
+            self.assertFalse(journal.exists())
+            receipt.unlink(missing_ok=True)
+
+    def test_worker_adds_first_mixed_entry_and_reopens_the_same_profile(self):
+        # Run the actual models/status worker and its Python writer in a disposable profile.
+        import venv
+        venv.EnvBuilder().create(self.kit / "runtime/python-env")
+        local = Path(os.environ["LOCALAPPDATA"])
+        shared.write_file(local / "CodexAppManager/usb-codex-home/config.toml", b"# installed test account")
+        base = local / "CodexAppManager/claude-desktop"
+        helper = base / "Get-UsbClaudeCredential.ps1"
+        shared.write_file(helper, b"# fixture")
+        shared.save(base / "connection.json", {"identity":"fixture", "pipe":"pipe"})
+        shared.write_file(base / "desktop-version", b"6.28899.6.0")
+        shared.write_file(base / "shared/ready-v1", b"fixture|pipe|shared-v4")
+        shared.save(self.base / "6.28899.6.0/release.json", {})
+        library = local / "Claude-3p/configLibrary"
+        profile_id = "00000000-0000-4000-8000-000000157210"
+        path = library / (profile_id+".json")
+        shared.save(library / "_meta.json", {"appliedId":profile_id})
+        for name in ("Claude", "Claude-3p"):
+            shared.save(local / name / "claude_desktop_config.json", {"deploymentMode":"3p"})
+        native = ["claude-opus-5-5","claude-sonnet-5-5","claude-haiku-5-5"]
+        original = {"inferenceProvider":"gateway","inferenceGatewayBaseUrl":"https://404token.xyz",
+                    "inferenceCredentialHelper":str(helper),"inferenceModels":native,"theme":"existing"}
+        shared.save(path,original)
+        wire = "local-extra/claude-sonnet-5-5"
+        entry = {"name":wire,"labelOverride":"Gemini 4 Neon"}
+        url = "http://127.0.0.1:18443"
+        args = {"operation":"add","model":wire,"entry":entry,"relayUrl":url}
+        script = (ROOT / "src-tauri/src/app/claude_desktop.ps1").read_text(encoding="utf-8")
+        overrides = r"""
+        $machineRoot=$env:QA_BASE
+        function SelectDesktop { $script:runtime=$base; $script:classic=$false }
+        function RuntimeReady { $true }
+        """
+        head, main = script.split("try {\n    $syncOnly=",1)
+        driver = self.base/"worker.ps1"
+        driver.write_text(head+overrides+"\ntry {\n    $syncOnly="+main,encoding="utf-8-sig")
+        env = {**os.environ, "CAM_CLAUDE_ID":"fixture","CAM_CLAUDE_PIPE":"pipe","QA_BASE":str(self.base),
+               "CAM_CLAUDE_CODEX_HOME":str(self.home),"CAM_CLAUDE_MODEL_REQUEST":json.dumps(args),
+               "CAM_CLAUDE_SHARED":(ROOT/"src-tauri/src/app/claude_shared.py").read_text(encoding="utf-8")}
+        def run(action):
+            shell = Path(os.environ["SystemRoot"])/"System32/WindowsPowerShell/v1.0/powershell.exe"
+            return subprocess.run([shell,"-NoProfile","-ExecutionPolicy","RemoteSigned","-File",driver],
+                                  env=dict(env,CAM_CLAUDE_ACTION=action), capture_output=True).returncode
+        self.assertEqual(run("models"),52)
+        self.assertEqual(shared.read_json(path),original)
+        env["CAM_CLAUDE_HELPER_EXE"] = "Zml4dHVyZQ=="
+        self.assertEqual(run("models"),0)
+        saved = shared.read_json(path)
+        self.assertEqual(saved["inferenceModels"],native+[entry])
+        self.assertEqual(saved["inferenceGatewayBaseUrl"],url)
+        self.assertEqual(saved["inferenceCredentialHelper"], str(base/"Get-UsbClaudeCredential.exe"))
+        self.assertEqual(run("status"),12)
+        self.assertEqual(run("models"),0)
+        self.assertEqual(shared.read_json(path),saved)
+        options = {"behavesAs":"claude-sonnet-5-5","maxEffort":"high"}
+        env["CAM_CLAUDE_MODEL_REQUEST"] = json.dumps({"operation":"pickerOptions","options":{
+            wire:options, "local-extra/claude-opus-5-5":options}})
+        self.assertEqual(run("models"),0)
+        upgraded = dict(saved, inferenceModels=native + [dict(entry, **options)])
+        self.assertEqual(shared.read_json(path), upgraded)
+        previous_write = path.stat().st_mtime_ns
+        self.assertEqual(run("models"),0)
+        self.assertEqual(path.stat().st_mtime_ns, previous_write)
+        env["CAM_CLAUDE_MODEL_REQUEST"] = json.dumps({"operation":"reset"})
+        self.assertEqual(run("models"),0)
+        self.assertEqual(shared.read_json(path), original)
+
     def test_explicit_and_recovered_model_defaults_are_local(self):
         first = {"name": "claude-haiku-5-5", "supports1m": True}
         second = "claude-sonnet-5"
@@ -125,6 +327,7 @@ class JointSetup(unittest.TestCase):
 
     @unittest.skipUnless(os.name == "nt", "Windows desktop worker")
     def test_legacy_open_upgrades_once_before_launch(self):
+        shared.write_file(Path(os.environ["LOCALAPPDATA"]) / "CodexAppManager/usb-codex-home/config.toml", b"# installed test account")
         stamp = self.base / "ready-v1"
         trace = self.base / "calls"
         stamp.write_text("fixture|pipe")
@@ -133,22 +336,26 @@ class JointSetup(unittest.TestCase):
         shared.save(self.base / version / "release.json", {})
         shared.save(self.base / "connection.json", {"identity": "fixture", "pipe": "pipe"})
         (self.base / "helper.ps1").touch()
+        shared.save(self.base / "profile.json", {"inferenceCredentialHelper": str(self.base / "helper.ps1")})
         harness = r"""
 $ErrorActionPreference='Stop'
 $base=$env:QA_BASE; $machineRoot=$base; $action=$env:CAM_CLAUDE_ACTION
 $selection=Join-Path $base 'desktop-version'; $journal=Join-Path $base 'pending'
+$bundledVersion='1.4758.0.0'
 $helper=Join-Path $base 'helper.ps1'; $record=Join-Path $base 'connection.json'
+$nativeHelper=Join-Path $base 'helper.exe'; $profilePath=Join-Path $base 'profile.json'; $failure=27
 $sharedReady=Join-Path $base 'ready-v1'; $exe='fixture'; $connection=$env:QA_CREDENTIAL
 $ast=[Management.Automation.Language.Parser]::ParseFile($env:QA_WORKER,[ref]$null,[ref]$null)
-foreach($fn in $ast.EndBlock.Statements | Where-Object Name -in 'PutText','ReadJson','SyncForDesktop'){
+foreach($fn in $ast.EndBlock.Statements | Where-Object Name -in 'PutText','ReadJson','SyncForDesktop','InstallNativeCredentialHost','SetDesktopHelper'){
     . ([scriptblock]::Create($fn.Extent.Text))
 }
 function Get-Item { return $null }
-function SelectDesktop {}
+function SelectDesktop { $script:classic=$env:QA_CLASSIC -eq '1' }
 function SelectedProfileMatches { $true }
 function ProfileReady { $true }
 function RuntimeReady { $true }
 function RestoreSeedProtocol {}
+function Show-InstallStep {}
 function RunningApp {}
 function OtherDesktopRunning { $false }
 function Note($s){[IO.File]::AppendAllText((Join-Path $base 'calls'),$s+',')}
@@ -176,6 +383,23 @@ function WaitForDesktop {Note 'open'; return 1234}
         self.assertEqual(stamp.read_text(), "fixture|pipe|shared-v4")
         self.assertEqual(run("desktop"), 0)
         self.assertEqual(trace.read_text(), "profile,profile,prepare,open,open,")
+        # A normal preparation of an already updated desktop keeps its selection;
+        # only the explicit local switch creates a replacement transaction.
+        before_binding = (self.base / "connection.json").read_bytes()
+        profile_path = self.base / "profile.json"
+        before_profile = profile_path.read_bytes()
+        self.assertEqual(run("desktop", action="prepare"), 42)
+        self.assertFalse((self.base / "pending").exists())
+        self.assertEqual((self.base / "desktop-version").read_text(), version)
+        env["CAM_CLAUDE_USE_BUNDLED"] = "1"
+        self.assertEqual(run("desktop", action="prepare"), 41)
+        shared.save(self.base / "1.4758.0.0/release.json", {})
+        self.assertEqual(run("desktop", action="prepare"), 42)
+        self.assertEqual(shared.read_json(self.base / "pending"), {"from":version,"to":"1.4758.0.0"})
+        self.assertEqual((self.base / "connection.json").read_bytes(), before_binding)
+        self.assertEqual(profile_path.read_bytes(), before_profile)
+        (self.base / "pending").unlink()
+        env.pop("CAM_CLAUDE_USE_BUNDLED")
         for legacy, part in (("models-v2", "prepare"), ("shared-v3", "connections")):
             stamp.write_text("fixture|pipe|" + legacy)
             self.assertEqual(run("desktop", action="status"), 15)
@@ -187,6 +411,31 @@ function WaitForDesktop {Note 'open'; return 1234}
             self.assertTrue(trace.read_text().endswith(part + ",open,open,"))
             self.assertEqual(run("desktop", action="capabilities"), 0)
             self.assertEqual(run("desktop", action="status"), 12)
+
+        # An already-configured RC2 machine upgrades only its helper on first open.
+        env["QA_CLASSIC"] = "1"
+        version = "1.4758.0.0"
+        (self.base / "desktop-version").write_text(version)
+        shared.save(self.base / version / "release.json", {})
+        native = self.base / "helper.exe"
+        native.write_bytes(b"previous")
+        profile = self.base / "profile.json"
+        shared.save(profile, {"inferenceCredentialHelper": str(native), "inferenceModels": ["existing"]})
+        record = self.base / "connection.json"
+        binding = {"identity": "fixture", "pipe": "pipe", "credential": "opaque-fixture"}
+        shared.save(record, binding)
+        self.assertEqual(run("desktop"), 52)
+        env["CAM_CLAUDE_HELPER_EXE"] = "invalid-base64"
+        self.assertEqual(run("desktop"), 27)
+        self.assertEqual(shared.read_json(record), binding)
+        self.assertEqual(native.read_bytes(), b"previous")
+        env["CAM_CLAUDE_HELPER_EXE"] = "bmV3"
+        self.assertEqual(run("desktop"), 0)
+        self.assertEqual(native.read_bytes(), b"new")
+        self.assertEqual(shared.read_json(record), {**binding, "credentialHostVersion": 2})
+        env.pop("CAM_CLAUDE_HELPER_EXE")
+        self.assertEqual(run("desktop"), 0)
+        self.assertEqual(shared.read_json(profile)["inferenceModels"], ["existing"])
 
     def test_update_and_rollback_sync_tools_without_projecting_models(self):
         import venv
@@ -204,12 +453,17 @@ $base=$env:QA_BASE; $profilePath=Join-Path $base 'claude-profile.json'; $action=
 $sharedReady=Join-Path $base 'ready'; $journal=Join-Path $base 'pending'
 $selection=Join-Path $base 'selected'; $runtime=$base; $exe='qa'
 $ast=[Management.Automation.Language.Parser]::ParseFile($env:QA_WORKER,[ref]$null,[ref]$null)
-foreach ($fn in $ast.EndBlock.Statements | Where-Object Name -in 'SyncShared','SyncForDesktop','CompleteSelection','PutText'){
+$env:CAM_CLAUDE_PICKER_PAIRS=Get-Content -Raw (Join-Path (Split-Path $env:QA_WORKER) 'claude_picker_pairs.json')
+foreach ($fn in $ast.EndBlock.Statements | Where-Object Name -in 'SyncShared','SyncForDesktop','CompleteSelection','PutText','TestPickerTarget','ReadJson'){
     . ([scriptblock]::Create($fn.Extent.Text))
 }
 function Show-InstallStep {}
 function OtherDesktopRunning { $false }
-function SelectDesktop($version) { $script:selected=$version }
+function SelectDesktop($version) {
+    $script:selected=$version
+    $script:selectedPair=if ($version -eq 'new') {'6.28899.6.0/2.1.330'} else {'1.4758.0.0/2.1.119'}
+}
+function SetDesktopHelper {}
 function WaitForDesktop {}
 function RuntimeReady { return ($script:selected -eq 'old' -or $env:QA_FAIL -eq '0') }
 CompleteSelection ([pscustomobject]@{from='old';to='new'})

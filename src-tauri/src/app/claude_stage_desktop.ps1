@@ -3,7 +3,7 @@ $ErrorActionPreference = 'Stop'
 $env:PSModulePath = "$PSHOME\Modules"
 $root = Join-Path ([Environment]::GetFolderPath('ProgramFiles')) 'CodexUsbClaudeDesktop'
 $feed = 'https://update.404token.xyz/__codex_update__/claude/squirrel/'
-$bundled = @{desktop='6.28899.2.0';code='2.1.328';exe='997fa0850a14b1d428ce5aea52b47f329e17aa1b17c074a8d4f47c745009d7d0';archive='23e64dd91c09d522eb3571647e27efc40c174865ab5aa532d070d2ccb026c9a6'}
+$bundled = @{desktop='6.28899.6.0';code='2.1.330';exe='8dc26a3418d84959a831255ebbfb0fbb5ddaf2d908021a9433ae46f1222a6057';archive='9424831ad51c1ea74b485e172bfb21524a0784a3bead13140d0ee4ed0d2ed123'}
 $stage = $null
 $failure = 24
 $phase = 'prepare'
@@ -176,8 +176,8 @@ try {
             $phase='code'
             GetReleaseFile ($feed+$v+'/code.zst') $archive $phase
         } else {
-            [IO.File]::Copy((Join-Path $env:CAM_CLAUDE_MEDIA 'Claude-6.28899.2-x64-offline.exe'),$setup)
-            [IO.File]::Copy((Join-Path $env:CAM_CLAUDE_MEDIA 'claude-code-2.1.328-win32-x64.exe.zst'),$archive)
+            [IO.File]::Copy((Join-Path $env:CAM_CLAUDE_MEDIA 'Claude-6.28899.6-x64.exe'),$setup)
+            [IO.File]::Copy((Join-Path $env:CAM_CLAUDE_MEDIA 'claude-code-2.1.330.zst'),$archive)
         }
         $phase='verify'
         if ($isUpdate) { [Console]::Out.WriteLine('progress verify') }

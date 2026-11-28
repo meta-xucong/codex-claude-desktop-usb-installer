@@ -80,6 +80,10 @@ impl Fixture {
                                 {"id":"fixture-bad-stream","owned_by":"fixture"}]}))
                                 .unwrap(),
                             )
+                        } else if path == "/v1/responses" && body["model"] == "fixture-rate-limited" {
+                            (429, "application/json", b"{}".to_vec())
+                        } else if path == "/v1/responses" && body["model"] == "fixture-unavailable" {
+                            (503, "application/json", b"{}".to_vec())
                         } else if path == "/v1/responses" {
                             let (kind, bytes) = handle_response(&body, &mut shared.lock().unwrap());
                             (200, kind, bytes)
@@ -385,6 +389,18 @@ fn complete_loopback_workflow_never_certifies_native_shell_or_skills() {
     assert_eq!(state.continued_tools, 3);
 }
 
+#[test]
+fn reasoning_probe_reports_429_and_503_without_retrying_generation() {
+    let fixture = Fixture::start();
+    let client = ProbeClient::new(&fixture.base, "fixture-only-key", Arc::new(AtomicBool::new(false)),
+        Instant::now() + Duration::from_secs(15)).unwrap();
+    for (id, error) in [("fixture-rate-limited", ProbeError::RateLimited),
+                        ("fixture-unavailable", ProbeError::ServiceUnavailable)] {
+        let result = tauri::async_runtime::block_on(client.quick_text_with_effort(id, "fixture", "low"));
+        assert_eq!(result, Err(error));
+    }
+    assert_eq!(client.requests_started(), 2);
+}
 #[test]
 fn directory_only_check_sends_one_models_request_and_no_generation() {
     let fixture = Fixture::start();

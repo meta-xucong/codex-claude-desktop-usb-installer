@@ -697,18 +697,18 @@ if ((Get-JsonInteger $usbManifest "schemaVersion") -ne 3 -or
 }
 if ($ClaudeMediaSource) {
     if ($architecture -ine 'x64') { throw 'Claude Desktop 介质仅支持 Windows x64' }
-    $desktopName = 'Claude-6.28899.2-x64-offline.exe'
-    $runtimeName = 'claude-code-2.1.328-win32-x64.exe.zst'
+    $desktopName = 'Claude-6.28899.6-x64.exe'
+    $runtimeName = 'claude-code-2.1.330.zst'
     $dest = Join-Path $output 'payload\claude'
     [void](New-Item -Path $dest -ItemType Directory -Force)
-    foreach ($name in $desktopName,$runtimeName) {
+    foreach ($name in $desktopName,$runtimeName,'Git-2.56.1-64-bit.exe') {
         Copy-Item -LiteralPath (Join-Path $ClaudeMediaSource $name) -Destination (Join-Path $dest $name) -ErrorAction Stop
     }
     $worker = [IO.File]::ReadAllText((Join-Path $repo 'src-tauri\src\app\claude_desktop.ps1')).Replace("`r`n","`n")
     [IO.File]::WriteAllText((Join-Path $dest 'claude-desktop-worker.ps1'), $worker, [Text.UTF8Encoding]::new($true))
     $stage = [IO.File]::ReadAllText((Join-Path $repo 'src-tauri\src\app\claude_stage_desktop.ps1')).Replace("`r`n","`n")
     [IO.File]::WriteAllText((Join-Path $dest 'claude-desktop-stage.ps1'), $stage, [Text.UTF8Encoding]::new($true))
-    $usbManifest.claudeDesktop = [ordered]@{distribution='official-exe';desktop='6.28899.2.0';code='2.1.328'}
+    $usbManifest.claudeDesktop = [ordered]@{distribution='official-exe';desktop='6.28899.6.0';code='2.1.330'}
 }
 [System.IO.File]::WriteAllText((Join-Path $output "usb-manifest.json"), ($usbManifest | ConvertTo-Json -Depth 8), $utf8NoBom)
 

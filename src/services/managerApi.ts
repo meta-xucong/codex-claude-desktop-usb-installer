@@ -1989,12 +1989,12 @@ export const managerApi = {
   usbClaudeOpen(): Promise<void> {
     return invoke("usb_claude_open");
   },
-  usbClaudePrepare(): Promise<void> {
-    return invoke("usb_claude_prepare");
+  usbClaudePrepare(preferBundled?: boolean): Promise<void> {
+    return preferBundled ? invoke("usb_claude_prepare", {preferBundled}) : invoke("usb_claude_prepare");
   },
-  manageClaudeModels(operation: "state" | "refresh" | "add" | "default" | "reset", model?: string, binding?: string, progress?: (stage: "probing" | "saving") => void) {
+  manageClaudeModels(operation: "state" | "refresh" | "add" | "effort" | "default" | "reset", model?: string, binding?: string, progress?: (stage: "probing" | "saving") => void) {
     const onStage = progress ? new Channel(progress) : undefined;
-    return invoke<{ ready: boolean; binding: string; configured: string[]; native?: string[]; directory: string[] }>("manage_claude_models", { operation, model, binding, onStage });
+    return invoke<{ ready: boolean; binding: string; configured: string[]; native?: string[]; directory: string[]; directoryLoaded?: boolean; desktopUnsupported?: string[]; needsPickerRepair?: string[]; effortCaps?: Record<string, string | null>; effortWarning?: string }>("manage_claude_models", { operation, model, binding, onStage });
   },
   testClaudeModel(model: string, binding: string) {
     return invoke<{ ready: boolean; probeError?: string | null }>("manage_claude_models", { operation: "test", model, binding });
@@ -2003,7 +2003,7 @@ export const managerApi = {
     return scope ? invoke("usb_claude_sync_skills", { scope }) : invoke("usb_claude_sync_skills");
   },
   usbClaudeCheckUpdate() {
-    return invoke<{ kind: "none" | "notInstalled" | "recover" } | { kind: "available"; currentVersion: string; latestVersion: string; codeVersion: string; expected: string }>("usb_claude_check_update");
+    return invoke<({ kind: "none" | "notInstalled" | "recover" | "sourceUnavailable" } | { kind: "pinned"; currentVersion: string; latestVersion: string; codeVersion: string } | { kind: "available"; currentVersion: string; latestVersion: string; codeVersion: string; expected: string; targetHasGeminiPicker?: boolean }) & {canSelectBundledGemini?: boolean}>("usb_claude_check_update");
   },
   usbClaudeUpdate(expected: string): Promise<boolean> {
     return invoke("usb_claude_update", { expected });

@@ -1169,6 +1169,8 @@ pub fn run() {
                         !crate::app::usb_guard::guard_required()
                     }
                 };
+                #[cfg(target_os = "windows")]
+                let _ = recovery_app.emit("usb-guard://initialized", ());
                 #[cfg(not(target_os = "windows"))]
                 let usb_startup_ready = true;
 

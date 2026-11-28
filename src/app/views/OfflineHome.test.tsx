@@ -138,6 +138,16 @@ describe("OfflineHome", () => {
   const installedDual = { status: "managed", installed: USB_PORTABLE_CODEX,
     usbPayloadVersion: PAYLOAD.codexDesktopVersion, usbClaudeIncluded: true } as const;
 
+  it.each(["install", "prepare"] as const)("offers installation without a Claude launch for a disconnected host (%s)", async (state) => {
+    api.winStatus.mockResolvedValue({ status: "none", installed: null, usbClaudeIncluded: true });
+    api.usbClaudeStatus.mockResolvedValue(state);
+    renderView();
+    expect(await screen.findByRole("button", { name: "一键安装 Codex 和 Claude" })).toBeEnabled();
+    await waitFor(() => expect(api.usbClaudeStatus).toHaveBeenCalled());
+    expect(screen.queryByRole("button", { name: "启动 Claude" })).not.toBeInTheDocument();
+    expect(api.usbClaudePrepare).not.toHaveBeenCalled();
+  });
+
   it("keeps Claude transfer progress, failure detail and retry in the update sheet", async () => {
     let emit!: (event: {payload: string}) => void;
     vi.mocked(listen).mockImplementation(async (event, callback) => {
@@ -182,13 +192,14 @@ describe("OfflineHome", () => {
     api.winStatus.mockResolvedValue(installedDual);
     let resolveCodex!: (value: Awaited<ReturnType<typeof managerApi.checkCodexPayloadUpdate>>) => void;
     api.checkCodexPayloadUpdate.mockImplementationOnce(() => new Promise(resolve => { resolveCodex = resolve; }));
-    api.usbClaudeCheckUpdate.mockResolvedValue({kind:"available", currentVersion:"6.1", latestVersion:"6.2", codeVersion:"2.5", expected:"6.2/2.5"});
+    api.usbClaudeCheckUpdate.mockResolvedValue({kind:"available", currentVersion:"6.1", latestVersion:"6.2", codeVersion:"2.5", expected:"6.2/2.5", targetHasGeminiPicker:false});
     renderView();
     await userEvent.click(await screen.findByTestId("codex-payload-update"));
     await userEvent.click(await screen.findByRole("button",{name:"更新 Claude"}));
     await waitFor(() => expect(api.usbClaudeUpdate).toHaveBeenCalledTimes(1));
     await act(async () => resolveCodex({kind:"available",info:{channel:"codex",currentVersion:"1",latestVersion:"2",payload:{},requiresRestart:false,releaseNotes:null,sizeBytes:null}}));
     expect(await screen.findByRole("button",{name:"更新 Codex"})).toBeVisible();
+    expect(await screen.findByRole("button",{name:"切换到随包第三方模型兼容版 6.28899.6"})).toBeEnabled();
     expect(api.applyCodexPayloadUpdate).not.toHaveBeenCalled();
   });
 
@@ -201,6 +212,48 @@ describe("OfflineHome", () => {
     expect(await screen.findByText("Claude 暂无可用更新。")).toBeVisible();
     expect(screen.queryByRole("button",{name:/^更新 (Codex|Claude)$/})).toBeNull();
     expect(api.usbClaudeUpdate).not.toHaveBeenCalled();
+  });
+
+  it("shows the relay pair and keeps the working Gemini version selectable for launch", async () => {
+    api.winStatus.mockResolvedValue(installedDual);
+    api.usbClaudeStatus.mockResolvedValue("ready");
+    api.usbClaudeCheckUpdate.mockResolvedValue({kind:"pinned", currentVersion:"1.4758.0.0", latestVersion:"6.28899.6.0", codeVersion:"2.1.330"});
+    renderView();
+    await userEvent.click(await screen.findByTestId("codex-payload-update"));
+    expect(await screen.findByText(/Gemini 兼容版 1\.4758\.0\.0.*6\.28899\.6\.0.*2\.1\.330/)).toBeVisible();
+    expect(screen.queryByRole("button", {name:"更新 Claude"})).toBeNull();
+    expect(api.usbClaudeUpdate).not.toHaveBeenCalled();
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("button", {name:"关闭"}));
+    expect(await screen.findByRole("button", {name:"启动 Claude"})).toBeEnabled();
+  });
+
+  it("resumes a pending Claude update from the sheet and shows the resulting offer", async () => {
+    api.winStatus.mockResolvedValue(installedDual);
+    api.usbClaudeCheckUpdate.mockResolvedValueOnce({kind:"recover"}).mockResolvedValueOnce({kind:"none"});
+    api.usbClaudeUpdate.mockResolvedValue(true);
+    renderView();
+    await userEvent.click(await screen.findByTestId("codex-payload-update"));
+    await userEvent.click(await screen.findByRole("button", {name:"继续恢复 Claude 更新"}));
+    await waitFor(() => expect(api.usbClaudeCheckUpdate).toHaveBeenCalledTimes(2));
+    expect(api.usbClaudeUpdate).toHaveBeenCalledWith("recover");
+    expect(api.applyCodexPayloadUpdate).not.toHaveBeenCalled();
+  });
+
+  it("can select the local Gemini desktop explicitly when the update source is offline", async () => {
+    api.winStatus.mockResolvedValue(installedDual);
+    api.usbClaudeCheckUpdate.mockResolvedValueOnce({kind:"sourceUnavailable", canSelectBundledGemini:true})
+      .mockResolvedValueOnce({kind:"sourceUnavailable", canSelectBundledGemini:false});
+    api.usbClaudePrepare.mockResolvedValue();
+    renderView();
+    await userEvent.click(await screen.findByTestId("codex-payload-update"));
+    const label = "切换到随包第三方模型兼容版 6.28899.6";
+    const action = await screen.findByRole("button", {name:label});
+    expect(api.usbClaudePrepare).not.toHaveBeenCalled();
+    await userEvent.click(action);
+    await waitFor(() => expect(screen.queryByRole("button", {name:label})).toBeNull());
+    expect(api.usbClaudePrepare).toHaveBeenCalledWith(true);
+    expect(api.usbClaudeUpdate).not.toHaveBeenCalled();
+    expect(api.applyCodexPayloadUpdate).not.toHaveBeenCalled();
   });
 
   it("installs both clients once after the Codex account handoff", async () => {
@@ -660,6 +713,20 @@ describe("OfflineHome", () => {
     expect(screen.getByRole("button", { name: "检查并安装更新" })).toBeEnabled();
   });
 
+  it("shows the USB content failure for a portable installation found before its bundle path was known", async () => {
+    const detail = "U 盘内容校验失败：文件未列入 SHA256SUMS.txt：CodexDesktopSetup - 快捷方式.lnk";
+    api.winStatus.mockResolvedValue({ status: "managed", installed: USB_PORTABLE_CODEX });
+    api.usbGuardStatus
+      .mockResolvedValueOnce({ ...USB_GUARD, status: "starting", bundlePath: null, codexAllowed: false })
+      .mockResolvedValue({ ...USB_GUARD, status: "restricted", watchdog: "not-running", codexAllowed: false,
+        revocationState: "local_invalid", codexBlockReason: detail, message: "restricted" });
+    renderView();
+    expect(await screen.findByText(detail)).toBeInTheDocument();
+    expect(screen.queryByText(/Codex 已安装在其他位置/)).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "启动 Codex" })).not.toBeInTheDocument();
+    expect(api.winLaunch).not.toHaveBeenCalled();
+  });
+
   it.each(["authorized", "starting"])("reopens the matching installed USB without probing the MSIX (%s)", async (initial) => {
     api.winStatus.mockResolvedValue({ status: "external", installed: USB_PORTABLE_CODEX, usbPayloadVersion: PAYLOAD.codexDesktopVersion });
     if (initial === "starting") {
@@ -675,6 +742,11 @@ describe("OfflineHome", () => {
 
   it("uses the status returned after a slow USB authorization transition", async () => {
     const installedStatus = { status: "managed" as const, installed: USB_PORTABLE_CODEX, usbPayloadVersion: PAYLOAD.codexDesktopVersion };
+    let onReady: (() => void) | undefined;
+    listenMock.mockImplementation(async (event, handler) => {
+      if (event === "usb-guard://initialized") onReady = () => handler({ event, id: 0, payload: undefined as never });
+      return () => {};
+    });
     const starting = { ...USB_GUARD, status: "starting" as const, codexAllowed: false };
     let finish!: (value: typeof installedStatus) => void;
     api.winStatus.mockResolvedValueOnce({ ...installedStatus, status: "external",
@@ -682,10 +754,33 @@ describe("OfflineHome", () => {
       .mockReturnValueOnce(new Promise((resolve) => { finish = resolve; }));
     api.usbGuardStatus.mockResolvedValueOnce(starting).mockResolvedValueOnce(starting).mockResolvedValue(USB_GUARD);
     renderView();
+    await waitFor(() => expect(api.usbGuardStatus).toHaveBeenCalledTimes(2));
+    act(() => onReady?.());
     await waitFor(() => expect(api.winStatus).toHaveBeenCalledTimes(2));
     finish(installedStatus);
     await waitFor(() => expect(screen.getByRole("button", { name: "启动 Codex" })).toBeEnabled());
     expect(api.offlinePayloadProbe).not.toHaveBeenCalled();
+    expect(api.offlinePayloadStage).not.toHaveBeenCalled();
+  });
+
+  it("enables launch after authorization even when the first snapshot had no payload version", async () => {
+    let onReady: (() => void) | undefined;
+    listenMock.mockImplementation(async (event, handler) => {
+      if (event === "usb-guard://initialized") onReady = () => handler({ event, id: 0, payload: undefined as never });
+      return () => {};
+    });
+    let guard: UsbGuardStatus = { ...USB_GUARD, status: "starting", bundlePath: null, codexAllowed: false };
+    api.usbGuardStatus.mockImplementation(async () => guard);
+    api.winStatus.mockResolvedValueOnce({ status: "managed", installed: USB_PORTABLE_CODEX })
+      .mockResolvedValue({ status: "managed", installed: USB_PORTABLE_CODEX, usbPayloadVersion: PAYLOAD.codexDesktopVersion });
+    api.offlinePayloadProbe.mockRejectedValueOnce(new Error("startup pending"));
+    renderView();
+    await waitFor(() => expect(api.offlinePayloadProbe).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(onReady).toBeDefined());
+    guard = USB_GUARD;
+    act(() => onReady?.());
+    await userEvent.click(await screen.findByRole("button", { name: "启动 Codex" }));
+    await waitFor(() => expect(api.winLaunch).toHaveBeenCalledTimes(1));
     expect(api.offlinePayloadStage).not.toHaveBeenCalled();
   });
 
@@ -697,6 +792,20 @@ describe("OfflineHome", () => {
     renderView();
     await waitFor(() => expect(api.offlinePayloadProbe).toHaveBeenCalledTimes(1));
     expect(api.offlinePayloadStage).not.toHaveBeenCalled();
+  });
+
+  it("opens an authorized Claude desktop while the separate Codex media check is pending", async () => {
+    api.winStatus.mockResolvedValue({ status: "managed", installed: USB_PORTABLE_CODEX, usbClaudeIncluded: true });
+    let finish!: (value: OfflinePayloadReport) => void;
+    api.offlinePayloadProbe.mockReturnValue(new Promise((resolve) => { finish = resolve; }));
+    renderView();
+    expect(await screen.findByRole("button", { name: /正在确认已安装版本/ })).toBeDisabled();
+    await userEvent.click(await screen.findByRole("button", { name: "启动 Claude" }));
+    expect(api.usbClaudeOpen).toHaveBeenCalledTimes(1);
+    expect(api.usbClaudePrepare).not.toHaveBeenCalled();
+    expect(api.offlinePayloadStage).not.toHaveBeenCalled();
+    finish(PAYLOAD);
+    await waitFor(() => expect(screen.getByRole("button", { name: "启动 Codex" })).toBeEnabled());
   });
 
   it("shows an existing program is being checked while the package probe is pending", async () => {
@@ -802,9 +911,9 @@ describe("OfflineHome", () => {
 
     await user.click(manageModels);
     await screen.findByRole("heading", { name: "管理模型" });
+    await waitFor(() => expect(api.manageNativeModelCatalog).toHaveBeenCalledWith({ operation: "state" }));
     await waitFor(() => expect(api.gatewayModelProbe).toHaveBeenCalledTimes(1));
-    expect(api.gatewayModelProbe.mock.calls[0]?.[0].selectedModelIds).toEqual([]);
-    expect(api.manageNativeModelCatalog).toHaveBeenCalledWith({ operation: "state" });
+    expect(api.gatewayModelProbe.mock.calls[0]?.[0]).toMatchObject({ selectedModelIds: [], costConsent: false });
   });
 
   it("disables the initial install action for an unsigned USB", async () => {

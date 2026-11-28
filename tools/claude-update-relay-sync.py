@@ -208,14 +208,28 @@ def official_squirrel(version):
     return found[0]
 
 
+def squirrel_offer(export, release):
+    # Operations places this QA receipt beside the export only after the
+    # official picker, a traced Gemini message and reopen pass for these bytes.
+    evidence = export/"squirrel-gemini-verified.json"
+    offer = {k:release[k] for k in ("desktop", "code", "exe", "archive")}
+    if evidence.is_file() and relay.read_json(evidence) == offer:
+        offer["geminiPickerVerified"] = True
+    return offer
+
 def publish_squirrel(export, pair):
     channel = export/"squirrel"
     channel.mkdir(exist_ok=True)
     published = channel/"latest.json"
     previous = relay.read_json(published) if published.is_file() else {}
     desktop = pair["desktop"]
-    if previous.get("desktop") == desktop and previous.get("archive") == pair["archive"] and (channel/desktop/"desktop.exe").is_file():
-        return previous
+    if previous.get("desktop") == desktop and previous.get("code") != pair["code"]:
+        raise ValueError("published desktop version cannot change its Code runtime")
+    if previous.get("desktop") == desktop and previous.get("archive") == pair["archive"] and (channel/desktop/"desktop.exe").is_file() and (channel/desktop/"code.zst").is_file():
+        offer = squirrel_offer(export, previous)
+        if offer != previous:
+            relay.write_json_atomic(published, offer)
+        return offer
     if not re.fullmatch(r"\d+\.\d+\.\d+\.0",desktop):
         raise ValueError("expected four-part desktop version")
     version = desktop.rsplit(".",1)[0]
@@ -247,7 +261,8 @@ def publish_squirrel(export, pair):
             relay.write_json_atomic(stage/"release.json",desc)
             stage.chmod(0o755)
             os.rename(stage,dest)
-        relay.write_json_atomic(published,desc)
+        offer = squirrel_offer(export,desc)
+        relay.write_json_atomic(published,offer)
         for old in channel.iterdir():
             if old.name in (desktop,previous.get("desktop")) or old.is_symlink() or not re.fullmatch(r"\d+\.\d+\.\d+\.0",old.name):
                 continue
@@ -255,7 +270,7 @@ def publish_squirrel(export, pair):
                 for name in ("desktop.exe","code.zst","release.json"):
                     (old/name).unlink()
                 old.rmdir()
-        return desc
+        return offer
 
 
 if __name__ == "__main__":

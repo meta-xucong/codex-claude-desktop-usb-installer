@@ -580,27 +580,6 @@ pub async fn manager_install_update(
 
 // ── Codex payload update channel (docs/UPDATE-CHANNELS.md § "Channel: codex")
 
-/// Resolve the payload update mode only from the backend USB authorization
-/// state. The renderer cannot select a recovery mode or provide a bundle path.
-fn authorized_codex_payload_root() -> Result<(PathBuf, bool), AppError> {
-    match crate::app::usb_guard::authorized_signed_bundle_identity() {
-        Ok((root, _)) => Ok((root, false)),
-        Err(normal_error) if crate::app::usb_guard::guard_required() => {
-            crate::app::usb_guard::require_signed_codex_reinstall_bundle(
-                "codex-payload-command-route",
-            )
-            .map(|authorization| (authorization.bundle_root, true))
-            .map_err(|reinstall_error| {
-                log::debug!(
-                    "restricted Codex reinstall route denied after normal gate: {reinstall_error}"
-                );
-                normal_error
-            })
-        }
-        Err(error) => Err(error),
-    }
-}
-
 /// Read-only check of the USB payload against the configured codex payload
 /// repo. Returns `None` when up to date. Network failures surface as errors;
 /// the frontend decides how softly to present them.
@@ -611,18 +590,8 @@ pub async fn payload_check_codex(
     if !matches!(state.target.os, OperatingSystem::Windows) {
         return Err(AppError::UnsupportedPlatform.into());
     }
-    let (bundle_root, reactivation_reinstall) = authorized_codex_payload_root()?;
-    let settings = PersistedAppSettings::load();
-    let ctx = crate::app::update_channel::UpdateContext {
-        bundle_root,
-        settings,
-    };
-    tauri::async_runtime::spawn_blocking(move || {
-        if reactivation_reinstall {
-            crate::app::channels::codex::check_reinstall(&ctx)
-        } else {
-            crate::app::channels::codex::check(&ctx)
-        }
+    tauri::async_runtime::spawn_blocking(|| {
+        crate::app::channels::codex::check(PersistedAppSettings::load())
     })
     .await
     .map_err(|e| AppError::Internal(format!("join: {e}")))?
@@ -643,7 +612,8 @@ pub async fn payload_apply_codex(
         return Err(AppError::UnsupportedPlatform.into());
     }
     reject_uninstall_handoff(&state)?;
-    let (bundle_root, reactivation_reinstall) = authorized_codex_payload_root()?;
+    let (identity, reactivation_reinstall) = crate::app::channels::codex::update_route(crate::app::usb_guard::update_check_identity())?;
+    let bundle_root = identity.bundle_root;
     let settings = PersistedAppSettings::load();
     let ctx = crate::app::update_channel::UpdateContext {
         bundle_root,
@@ -3429,7 +3399,7 @@ pub async fn usb_claude_open(state: State<'_, ManagerState>) -> Result<(), Comma
 }
 
 #[tauri::command]
-pub async fn usb_claude_prepare(app: AppHandle, state: State<'_, ManagerState>) -> Result<(), CommandError> {
+pub async fn usb_claude_prepare(app: AppHandle, state: State<'_, ManagerState>, prefer_bundled: Option<bool>) -> Result<(), CommandError> {
     let operations = state.operations.clone();
     run_claude_operation(state, OperationKind::Install, move |op| {
         crate::app::claude_desktop::prepare(|stage| {
@@ -3437,7 +3407,7 @@ pub async fn usb_claude_prepare(app: AppHandle, state: State<'_, ManagerState>) 
                 downloaded: 0, total: 0, source: format!("claude-desktop:{stage}"),
             });
             let _ = app.emit("claude-desktop://progress", stage);
-        })
+        }, prefer_bundled.unwrap_or(false))
     }).await
 }
 
@@ -4993,7 +4963,11 @@ pub async fn win_uninstall_bundle(
         // CCSwitch termination uses the active lease's PID list.  Stop and
         // remove the helper only after that step and machine AppX data backup
         // have had a chance to use the verified bound-volume lease.
-        let guard_notes = crate::app::usb_guard::stop_and_uninstall();
+        let guard_notes = if codex.as_ref().is_ok_and(|r| r.outcome.primary_ok) {
+            crate::app::usb_guard::stop_and_uninstall()
+        } else {
+            vec!["便携程序仍待卸载，已保留 U 盘守护及重试所需记录。".into()]
+        };
         let mut report =
             combine_bundle_uninstall(codex, ccswitch, purge_user_data, purge_ccswitch_data);
         report.notes.extend(guard_notes);
@@ -5093,6 +5067,21 @@ pub async fn win_uninstall_bundle(
                         defer_shared_bundle_cleanup(&mut report, &error);
                     }
                 }
+            }
+        }
+        #[cfg(windows)]
+        if report.outcome.primary_ok && report.ccswitch.as_ref().is_some_and(|s| s.success)
+            && crate::app::usb_guard::current_bundle_root().is_some_and(|root|
+                crate::app::claude_desktop::included(&root)) {
+            if let Err(error) = crate::app::claude_uninstall::run(&mut report.notes) {
+                report.success = false;
+                report.outcome.primary_ok = false;
+                report.outcome.app_state = "unknown".into();
+                let detail = format!("本机 Claude 卸载未完成：{error}");
+                report.outcome.push_warning(detail.clone());
+                report.message = detail;
+                finish_bundle_uninstall_report(&mut report);
+                return report;
             }
         }
         purge_uninstalled_bundle_profile(&mut report, purge_user_data, crate::app::win_update::purge_bundle_codex_profile);

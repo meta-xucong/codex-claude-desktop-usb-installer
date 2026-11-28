@@ -51,7 +51,7 @@ type ProbeCache = {
 };
 
 const SAFE_PROBE_ERROR_CODE = /^[a-z0-9-]{1,64}$/;
-type ProbeFailureReasonKey = "auth" | "http" | "http400" | "storeUnsupported" | "rejected" | "noCompatibleSettings" | "network" | "timeout" | "response" | "large" | "binding" | "cancelled" | "budget" | "incomplete" | "local" | "unknown";
+type ProbeFailureReasonKey = "auth" | "http" | "rateLimited" | "serviceUnavailable" | "http400" | "storeUnsupported" | "rejected" | "noCompatibleSettings" | "network" | "timeout" | "response" | "large" | "binding" | "cancelled" | "budget" | "incomplete" | "local" | "unknown";
 
 function safeProbeErrorCode(value: unknown): string | null {
   return typeof value === "string" && SAFE_PROBE_ERROR_CODE.test(value) ? value : null;
@@ -76,6 +76,8 @@ function probeFailureReasonKey(code: string | null, localFailure = false): Probe
   if (localFailure) return "local";
   switch (code) {
     case "upstream-auth": return "auth";
+    case "upstream-rate-limited": return "rateLimited";
+    case "upstream-service-unavailable": return "serviceUnavailable";
     case "upstream-http": return "http";
     case "upstream-http-400": return "http400";
     case "upstream-store-unsupported": return "storeUnsupported";
@@ -187,7 +189,7 @@ export function UpstreamModelManagerSheet({
   const [tab, setTab] = useState<"codex" | "claude">("codex");
   const [claude, setClaude] = useState<Awaited<ReturnType<typeof managerApi.manageClaudeModels>> | null>(null);
   const [claudeError, setClaudeError] = useState<string | null>(null);
-  const [claudeOperation, setClaudeOperation] = useState<"state" | "refresh" | "add" | "default" | "reset" | "test" | null>(null);
+  const [claudeOperation, setClaudeOperation] = useState<"state" | "refresh" | "add" | "effort" | "default" | "reset" | "test" | null>(null);
   const claudeBusy = claudeOperation !== null;
   const [claudeRow, setClaudeRow] = useState<{ id: string; stage: "preparing" | "probing" | "saving" } | null>(null);
   const [claudeFailures, setClaudeFailures] = useState<Record<string, string>>({});
@@ -196,13 +198,13 @@ export function UpstreamModelManagerSheet({
   const claudeSequence = useRef(0);
   const titleId = useId();
   const descriptionId = useId();
-  const [report, setReport] = useState<GatewayModelProbeReport | null>(() => readProbeCache()?.report ?? null);
+  const [report, setReport] = useState<GatewayModelProbeReport | null>(null);
   const [activeIds, setActiveIds] = useState<string[]>([]);
   const [catalogStatus, setCatalogStatus] = useState<string | null>(null);
-  const [failedTestIds, setFailedTestIds] = useState<string[]>(() => readProbeCache()?.failedTestIds ?? []);
-  const [failureCodeById, setFailureCodeById] = useState<Record<string, string>>(() => readProbeCache()?.failureCodeById ?? {});
-  const [availabilityById, setAvailabilityById] = useState<Record<string, Availability>>(() => readProbeCache()?.availabilityById ?? {});
-  const [cacheUpdatedAtMs, setCacheUpdatedAtMs] = useState<number | null>(() => readProbeCache()?.updatedAtMs ?? null);
+  const [failedTestIds, setFailedTestIds] = useState<string[]>([]);
+  const [failureCodeById, setFailureCodeById] = useState<Record<string, string>>({});
+  const [availabilityById, setAvailabilityById] = useState<Record<string, Availability>>({});
+  const [cacheUpdatedAtMs, setCacheUpdatedAtMs] = useState<number | null>(null);
   const [bulkProgress, setBulkProgress] = useState<{ current: number; total: number } | null>(null);
   const [confirmBulkTest, setConfirmBulkTest] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -266,7 +268,7 @@ export function UpstreamModelManagerSheet({
     if (reportSnapshot) setCacheUpdatedAtMs(writeProbeCache(reportSnapshot, nextAvailability, nextFailedIds, nextFailureCodes));
   }, [availabilityById, failedTestIds, failureCodeById, report]);
 
-  const discover = useCallback(async () => {
+  const discover = useCallback(async (knownState?: Awaited<ReturnType<typeof managerApi.manageNativeModelCatalog>>) => {
     if (loading || testingId || reasoningTestingId || addingId || resetting || addRequestId.current) return;
     const currentSession = ++session.current;
     setLoading(true);
@@ -287,7 +289,7 @@ export function UpstreamModelManagerSheet({
       requestId = newRequestId("upstream-discovery");
       requestIds.current.add(requestId);
       const [state, next] = await Promise.all([
-        refreshCatalogState(currentSession),
+        knownState ?? refreshCatalogState(currentSession),
         managerApi.gatewayModelProbe({
           requestId,
           selectedModelIds: [],
@@ -342,20 +344,28 @@ export function UpstreamModelManagerSheet({
     setCatalogStatus(null);
     setActiveIds([]);
     const currentSession = ++session.current;
-    const cache = readProbeCache();
-    if (cache) {
+    setReport(null);
+    setAvailabilityById({});
+    setFailedTestIds([]);
+    setFailureCodeById({});
+    setCacheUpdatedAtMs(null);
+    setError(null);
+    setMessage(null);
+    void refreshCatalogState(currentSession).then(state => {
+      if (!state || session.current !== currentSession) return;
+      const cache = readProbeCache();
+      if (!cache || cache.report.connectionFingerprint !== state.connectionFingerprint
+          || cache.report.credentialFingerprint !== state.credentialFingerprint) {
+        void discover(state);
+        return;
+      }
       setReport(cache.report);
       setAvailabilityById(cache.availabilityById);
       setFailedTestIds(cache.failedTestIds);
       setFailureCodeById(cache.failureCodeById ?? {});
       setCacheUpdatedAtMs(cache.updatedAtMs);
-      setError(null);
-      setMessage(null);
-      void refreshCatalogState(currentSession);
-    } else {
-      void discover();
-    }
-  }, [discover, open, refreshCatalogState]);
+    });
+  }, [open, refreshCatalogState, discover]);
 
   const testReasoningEfforts = useCallback(async (model: ModelRow) => {
     if (loading || testingId || reasoningTestingId || addingId || resetting || addRequestId.current || catalogStatus !== "ok" || !model.selectable || model.activeOnly) return;
@@ -418,9 +428,7 @@ export function UpstreamModelManagerSheet({
         setCacheUpdatedAtMs(writeProbeCache(reportWithDiscovery, availabilityById, failedTestIds, failureCodeById));
         if (next.status !== "passed" || !next.reasoningProofId) {
           const errorCode = safeProbeErrorCode(
-            next.errorCode === "no-effort-accepted"
-              ? next.errorCode
-              : next.reasoningResults?.find((row) => row.errorCode)?.errorCode ?? next.errorCode,
+            next.errorCode ?? next.reasoningResults?.find((row) => row.errorCode)?.errorCode,
           );
           const reason = t(`offline.nativeModelProbeFailureReason.${probeFailureReasonKey(errorCode)}` as const);
           saveAvailability(model.id, "failed", errorCode, reportWithDiscovery);
@@ -637,31 +645,44 @@ export function UpstreamModelManagerSheet({
       : null;
   const catalogActionReasonId = `${titleId}-catalog-action-reason`;
   const managerTooltip = `${t("offline.nativeModelManagerSteps")}\n\n${t("offline.nativeModelManagerCostWarning")}`;
-  const operationBusy = Boolean(loading || testingId || reasoningTestingId || addingId || resetting || addRequestId.current || bulkProgress);
+  const codexActionBusy = Boolean(testingId || reasoningTestingId || addingId || resetting || addRequestId.current || bulkProgress);
+  const operationBusy = loading || codexActionBusy;
+  const switchingBlocked = codexActionBusy || Boolean(claudeOperation && !["state", "refresh"].includes(claudeOperation));
   const claudeTab = dualEdition && tab === "claude";
+  const toolbarBusy = claudeTab ? claudeBusy : operationBusy;
   const bulkTestableModels = claudeTab ? claude?.directory ?? [] : report?.models.filter((model) => model.selectable) ?? [];
   const bulkRequestMinimum = bulkTestableModels.length;
   const bulkRequestEstimate = bulkTestableModels.length;
 
-  async function claudeAction(action: "state" | "refresh" | "add" | "default" | "reset", id?: string) {
+  async function claudeAction(action: "state" | "refresh" | "add" | "effort" | "default" | "reset", id?: string) {
     const seq = ++claudeSequence.current;
     setClaudeOperation(action);
     setClaudeError(null);
+    setMessage(null);
     if (id) {
-      setClaudeRow({ id, stage: action === "add" ? "preparing" : "saving" });
+      setClaudeRow({ id, stage: action === "add" || action === "effort" ? "preparing" : "saving" });
       setClaudeFailures(previous => { const next = {...previous}; delete next[id]; return next; });
     }
     try {
-      const view = action === "add" && id
+      const view = (action === "add" || action === "effort") && id
         ? await managerApi.manageClaudeModels(action, id, claude?.binding, stage => {
-          if (seq === claudeSequence.current) setClaudeRow({ id, stage });
+          if (seq !== claudeSequence.current) return;
+          setClaudeRow({ id, stage });
+          // For add, the worker only enters saving after the Messages probe succeeds.
+          if (action === "add") setClaudePassed(previous => stage === "saving"
+            ? [...new Set([...previous, id])] : previous.filter(item => item !== id));
         })
         : await managerApi.manageClaudeModels(action, id, claude?.binding);
       if (seq !== claudeSequence.current) return;
       setClaude(view);
-      if (action === "state" && view.ready) {
-        const refreshed = await managerApi.manageClaudeModels("refresh", undefined, view.binding);
-        if (seq === claudeSequence.current) setClaude(refreshed);
+      if (id && view.effortWarning) setMessage(t("dual.claudeEffortPartial", {reason: view.effortWarning}));
+      else if (id && (action === "add" || action === "effort") && view.effortCaps?.[id] === null) {
+        setMessage(t("dual.claudeNoEffort"));
+      }
+      if (action === "state" && view.ready && !(view.directoryLoaded ?? view.directory.length > 0)) {
+        setClaudeOperation("refresh");
+        const fresh = await managerApi.manageClaudeModels("refresh", undefined, view.binding);
+        if (seq === claudeSequence.current) setClaude(fresh);
       }
     } catch (cause) {
       if (seq === claudeSequence.current) {
@@ -680,7 +701,7 @@ export function UpstreamModelManagerSheet({
 
   useEffect(() => () => { ++claudeSequence.current; }, []);
 
-  async function testClaudeDirectory() {
+  async function testClaudeGateway(model?: string) {
     if (claudeBusy || !claude?.ready) return;
     const seq = ++claudeSequence.current;
     setConfirmBulkTest(false);
@@ -689,9 +710,11 @@ export function UpstreamModelManagerSheet({
     setMessage(null);
     let passed = 0;
     try {
-      for (const [index, id] of claude.directory.entries()) {
-        setBulkProgress({current: index + 1, total: claude.directory.length});
+      const models = model ? [model] : claude.directory;
+      for (const [index, id] of models.entries()) {
+        if (!model) setBulkProgress({current: index + 1, total: models.length});
         setClaudeRow({id, stage: "probing"});
+        setClaudePassed(previous => previous.filter(item => item !== id));
         const result = await managerApi.testClaudeModel(id, claude.binding);
         if (seq !== claudeSequence.current) return;
         if (!result.ready) throw new Error(t("dual.syncWaiting"));
@@ -701,12 +724,17 @@ export function UpstreamModelManagerSheet({
           if (reason) next[id] = reason; else delete next[id];
           return next;
         });
-        setClaudePassed(previous => reason ? previous.filter(item => item !== id) : [...previous.filter(item => item !== id), id]);
-        if (!reason) passed++;
+        if (!reason) {
+          setClaudePassed(previous => [...new Set([...previous, id])]);
+          passed++;
+        }
       }
-      setMessage(t("offline.nativeModelManagerTestAllDone", {passed, failed: claude.directory.length - passed}));
+      if (!model) setMessage(t("dual.claudeGatewaySummary", {passed, failed: models.length - passed}));
     } catch (cause) {
-      if (seq === claudeSequence.current) setClaudeError(errorMessage(cause));
+      if (seq !== claudeSequence.current) return;
+      const reason = errorMessage(cause);
+      if (model) setClaudeFailures(previous => ({...previous, [model]: reason}));
+      else setClaudeError(reason);
     } finally {
       if (seq === claudeSequence.current) {
         ++claudeSequence.current;
@@ -733,17 +761,18 @@ export function UpstreamModelManagerSheet({
 
   const configured = claude?.configured ?? [];
   const directory = claude?.directory ?? [];
-  const claudeDefault = configured[0];
-  const claudeMembers = new Set([...configured, ...(claude?.native ?? [])]);
+  const claudeConfigured = new Set(configured);
+  const discoveredDefaults = new Set(claude?.native ?? []);
+  const claudeDesktopUnsupported = new Set(claude?.desktopUnsupported ?? []);
 
-  const refreshing = claudeTab ? (claudeOperation === "state" || claudeOperation === "refresh") : loading;
+  const refreshing = claudeTab ? claudeOperation === "refresh" : loading;
   const toolbar = <>
         <div className="upstream-model-manager-toolbar">
           <button
             type="button"
             className="btn primary upstream-model-manager-compact-action"
             onClick={() => claudeTab ? void claudeAction("refresh") : void discover()}
-            disabled={operationBusy || claudeBusy}
+            disabled={toolbarBusy}
             title={t(claudeTab ? "offline.nativeModelManagerRefresh" : "offline.nativeModelManagerSteps")}
           >
             {refreshing ? <Icon name="loader" className="spinicon" /> : <Icon name="refresh" />}
@@ -753,12 +782,12 @@ export function UpstreamModelManagerSheet({
             type="button"
             className="btn ghost upstream-model-manager-compact-action"
             onClick={() => claudeTab ? setConfirmBulkTest(true) : void testAllModels()}
-            disabled={operationBusy || claudeBusy || !bulkTestableModels.length || (claudeTab ? !claude?.ready : catalogStatus !== "ok")}
+            disabled={toolbarBusy || !bulkTestableModels.length || (claudeTab ? !claude?.ready : catalogStatus !== "ok")}
             title={t("offline.nativeModelManagerCostWarning")}
           >
             {bulkProgress
               ? t("offline.nativeModelManagerTestAllProgress", bulkProgress)
-              : t("offline.nativeModelManagerTestAll")}
+              : t(claudeTab ? "dual.claudeTestAllGateways" : "offline.nativeModelManagerTestAll")}
           </button>
         </div>
             {confirmBulkTest ? (
@@ -768,7 +797,7 @@ export function UpstreamModelManagerSheet({
                   <button type="button" className="btn ghost upstream-model-manager-compact-action" onClick={() => setConfirmBulkTest(false)}>
                     {t("confirm.cancel")}
                   </button>
-                  <button type="button" className="btn primary upstream-model-manager-compact-action" onClick={() => claudeTab ? void testClaudeDirectory() : void runTestAllModels()}>
+                  <button type="button" className="btn primary upstream-model-manager-compact-action" onClick={() => claudeTab ? void testClaudeGateway() : void runTestAllModels()}>
                     {t("offline.nativeModelManagerTestAllStart")}
                   </button>
                 </div>
@@ -804,8 +833,8 @@ export function UpstreamModelManagerSheet({
         </div>
 
         {dualEdition && <div className="upstream-model-manager-toolbar" role="group" aria-label={t("dual.modelApp")}>
-          <button className={tab === "codex" ? "btn primary" : "btn ghost"} aria-pressed={tab === "codex"} disabled={operationBusy || claudeBusy} onClick={() => { setConfirmBulkTest(false); setMessage(null); setTab("codex"); }}>Codex</button>
-          <button className={tab === "claude" ? "btn primary" : "btn ghost"} aria-pressed={tab === "claude"} disabled={operationBusy || claudeBusy} onClick={() => {
+          <button className={tab === "codex" ? "btn primary" : "btn ghost"} aria-pressed={tab === "codex"} disabled={switchingBlocked} onClick={() => { setConfirmBulkTest(false); setMessage(null); setTab("codex"); }}>Codex</button>
+          <button className={tab === "claude" ? "btn primary" : "btn ghost"} aria-pressed={tab === "claude"} disabled={switchingBlocked} onClick={() => {
             setConfirmBulkTest(false);
             setMessage(null);
             setTab("claude");
@@ -814,28 +843,47 @@ export function UpstreamModelManagerSheet({
         </div>}
         {dualEdition && tab === "claude" ? <>
           {claude?.ready === false ? <p>{t("dual.syncWaiting")}</p> : <>
-            <p>{t(configured.length ? "dual.claudeCustom" : "dual.claudeAuto")}</p>
+            <p>{claude ? t(configured.length ? "dual.claudeCustom" : "dual.claudeAuto")
+              : t(claudeBusy ? "dual.modelsLoading" : "dual.modelsUnknown")}</p>
             <p className="upstream-model-manager-cost-note">{t("dual.claudeProbeCost")}</p>
             {toolbar}
-            <ul className="upstream-model-manager-list">{[...new Set([...directory, ...configured])].map(id => {
-              const added = claudeMembers.has(id);
+            {claude?.ready && !directory.length && !claudeBusy && !claudeError && <p>{t("dual.modelDirectoryHint")}</p>}
+            <ul className="upstream-model-manager-list">{[...new Set([...configured, ...discoveredDefaults, ...directory])].map(id => {
+              const desktopUnsupported = claudeDesktopUnsupported.has(id);
+              const needsRepair = claude?.needsPickerRepair?.includes(id);
+              const saved = claudeConfigured.has(id);
+              const discovered = discoveredDefaults.has(id);
               const stage = claudeRow?.id === id ? claudeRow.stage : null;
               const pending = stage === "preparing" ? t("dual.modelPreparing")
                 : stage === "saving" ? t("dual.modelSaving")
                 : stage === "probing" ? t("offline.nativeModelManagerTesting") : null;
               const reason = claudeFailures[id];
-              const membership = added ? t("dual.claudeAdded") : t(claudePassed.includes(id)
-                ? "offline.nativeModelManagerAvailabilityPassed" : "offline.nativeModelManagerNotTested");
-              const status = pending ?? (reason ? (added ? membership + " · " + reason : reason) : membership);
+              const canTestEffort = saved && Object.prototype.hasOwnProperty.call(claude?.effortCaps ?? {}, id);
+              const cap = canTestEffort ? claude?.effortCaps?.[id] : null;
+              const details = [
+                needsRepair ? t("dual.claudeLegacyPicker") : saved ? t("dual.claudeConfigured") : discovered ? t("dual.claudeDiscovered") : null,
+                claudePassed.includes(id) && t("dual.claudeGatewayPassed"),
+                cap && t("dual.claudeEffortCap", {cap}),
+                desktopUnsupported && t("dual.claudeDesktopUnsupported"),
+                reason,
+              ].filter(Boolean);
+              const status = pending ?? (details.join(" · ") || t("dual.claudeNotAdded"));
               return <ModelListRow key={id} model={id} testId={"claude-model-" + id} status={status}
-                actions={id === claudeDefault ? <span>{t("dual.modelDefault")}</span> :
-                  <button type="button" className={`btn ${added ? "ghost" : "primary"} upstream-model-manager-compact-action`}
-                    disabled={claudeBusy} onClick={() => void claudeAction(added ? "default" : "add", id)}>
-                    {pending ?? t(added ? "dual.makeDefault" : reason ? "offline.nativeModelManagerRetryPrepare" : "offline.nativeModelManagerPrepareAdd")}
-                  </button>} />;
+                actions={<>{desktopUnsupported ? directory.includes(id) && <button type="button" className="btn ghost upstream-model-manager-compact-action"
+                    disabled={claudeBusy} onClick={() => void testClaudeGateway(id)}>{pending ?? t("dual.claudeTestGateway")}</button>
+                  : needsRepair ? <button type="button" className="btn ghost upstream-model-manager-compact-action"
+                      disabled={claudeBusy} onClick={() => void claudeAction("add", id)}>{pending ?? t("dual.claudeRepairPicker")}</button>
+                  : id === configured[0] ? <span>{t("dual.claudePreferred")}</span> :
+                  <button type="button" className={`btn ${saved || discovered ? "ghost" : "primary"} upstream-model-manager-compact-action`}
+                    disabled={claudeBusy} onClick={() => void claudeAction(saved || discovered ? "default" : "add", id)}>
+                    {pending ?? t(saved || discovered ? "dual.claudeMakePreferred" : reason ? "offline.nativeModelManagerRetryPrepare" : "offline.nativeModelManagerPrepareAdd")}
+                  </button>}
+                  {canTestEffort && <button type="button" className="btn ghost upstream-model-manager-compact-action"
+                    disabled={claudeBusy} onClick={() => void claudeAction("effort", id)}>{t("dual.claudeTestEffort")}</button>}
+                </>} />;
             })}</ul>
             {message && <p role="status">{message}</p>}
-            {configured.length > 0 && <button className="btn ghost" disabled={claudeBusy} onClick={() => void claudeAction("reset")}>{t("offline.nativeModelManagerReset")}</button>}
+            {configured.length > 0 && <button className="btn ghost" disabled={claudeBusy} onClick={() => void claudeAction("reset")}>{t("dual.claudeOnlyNative")}</button>}
           </>}
           {claudeError && <p role="alert">{claudeError}</p>}
         </> : <>
@@ -971,14 +1019,12 @@ export function UpstreamModelManagerSheet({
           </ul>
         ) : loading ? (
           <p>{t("offline.nativeModelManagerDiscovering")}</p>
-        ) : report ? (
-          <p>{t("offline.nativeModelManagerEmpty")}</p>
-        ) : null}
+        ) : <p>{t(report ? "offline.nativeModelManagerEmpty" : "dual.modelDirectoryHint")}</p>}
 
         {activeOnlyRows.length > 0 ? (
-          <details className="upstream-model-manager-local-only">
-            <summary>{t("offline.nativeModelManagerLocalOnlyHeading")}</summary>
-            <p>{t("offline.nativeModelManagerLocalOnlyNotice")}</p>
+          <details className="upstream-model-manager-local-only" open={!report || undefined}>
+            <summary>{t(report ? "offline.nativeModelManagerLocalOnlyHeading" : "dual.localModelList")}</summary>
+            {report && <p>{t("offline.nativeModelManagerLocalOnlyNotice")}</p>}
             <ul className="upstream-model-manager-list">
               {activeOnlyRows.map((model) => (
                 <li key={model.id} data-testid={"upstream-model-configured-only-" + model.id}>

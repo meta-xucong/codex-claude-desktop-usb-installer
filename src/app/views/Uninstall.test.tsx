@@ -598,11 +598,13 @@ describe("Uninstall", () => {
   it("restores the data-only retry on remount without uninstalling either app", async () => {
     setPlatform("Win32");
     vi.mocked(managerApi.getUninstallHandoff).mockResolvedValueOnce({
-      id: "profile-retry", profileRetry: true, reportPath: "", message: "fixture.bin is still open",
+      id: "profile-retry", profileRetry: true, reportPath: "",
+      message: ".tmp：plugins-clone-fixture (os error 32) [in use: example.exe (PID 3456)]",
     });
     const onBack = vi.fn();
     render(<I18nProvider><Uninstall onBack={onBack} bundleMode /></I18nProvider>);
     expect(await screen.findByRole("button", { name: /Retry purging user data only/i })).toBeEnabled();
+    expect(screen.getByText(/User data is still in use/)).toHaveTextContent("example.exe (PID 3456)");
     expect(screen.queryByRole("button", { name: "Finish and exit" })).not.toBeInTheDocument();
     await userEvent.click(screen.getAllByRole("button", { name: "Back" }).at(-1)!);
     expect(managerApi.dismissUninstallProfileRetry).toHaveBeenCalledWith("profile-retry");

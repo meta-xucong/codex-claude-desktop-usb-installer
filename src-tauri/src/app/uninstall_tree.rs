@@ -51,6 +51,9 @@ unsafe extern "system" {
         ea_length: u32,
     ) -> i32;
     fn RtlNtStatusToDosError(status: i32) -> u32;
+    fn NtQueryInformationFile(
+        file: HANDLE, status: *mut IoStatusBlock, buffer: *mut c_void, size: u32, class: u32,
+    ) -> i32;
 }
 
 pub(super) struct Entry {
@@ -127,6 +130,50 @@ impl Entry {
                 0
             };
         self.child_with_access(name, access, after_check)
+    }
+
+    fn describe_lock(&self, name: &OsStr, mut error: String) -> String {
+            if error.contains("0xc0000043") {
+                if let Ok(entry) = self.child_with_access_and_share(
+                    name, FILE_READ_ATTRIBUTES | 0x0010_0000,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, || {},
+                ) {
+                    if let Some(owners) = entry.lock_owners() {
+                        error.push_str(&format!(" [in use: {owners}]"));
+                    }
+                }
+            }
+            error
+    }
+
+    // FileProcessIdsUsingFileInformation also accepts a directory handle.
+    // The snapshot is diagnostic only. Never terminate a PID returned here.
+    fn lock_owners(&self) -> Option<String> {
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        let mut words = [0usize; 128];
+        let mut status = IoStatusBlock { status_or_pointer: 0, information: 0 };
+        if unsafe { NtQueryInformationFile(self.handle, &mut status, words.as_mut_ptr().cast(),
+            size_of_val(&words) as u32, 47) } < 0 { return None; }
+        let count = words[0] as u32 as usize;
+        let pids = words.get(1..1usize.checked_add(count)?)?;
+        let owners: Vec<_> = pids.iter().filter_map(|&raw| {
+            let pid = u32::try_from(raw).ok()?;
+            if pid == 0 || pid == std::process::id() { return None; }
+            let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+            if handle.is_null() { return Some(format!("PID {pid}")); }
+            let mut path = [0u16; 1024];
+            let mut len = path.len() as u32;
+            let ok = unsafe { QueryFullProcessImageNameW(handle, 0, path.as_mut_ptr(), &mut len) };
+            unsafe { CloseHandle(handle) };
+            let path = OsString::from_wide(&path[..if ok != 0 { len as usize } else { 0 }]);
+            Some(match Path::new(&path).file_name() {
+                Some(name) => format!("{} (PID {pid})", name.to_string_lossy()),
+                None => format!("PID {pid}"),
+            })
+        }).collect();
+        (!owners.is_empty()).then(|| owners.join(", "))
     }
 
     fn child_for_read(&self, name: &OsStr) -> Result<Self, String> {
@@ -372,16 +419,32 @@ impl Entry {
     }
 
     fn walk(&self, delete: bool, depth: usize) -> Result<(), String> {
+        self.walk_until(delete, depth, None)
+    }
+
+    fn walk_until(&self, delete: bool, depth: usize, deadline: Option<std::time::Instant>) -> Result<(), String> {
         if depth > 256 {
             return Err("清理目录层级异常，停止遍历".into());
         }
         let info = self.info()?;
         if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            let mut blocked = None;
             for name in self.names()? {
-                self.child(&name, delete)
-                    .and_then(|child| child.walk(delete, depth + 1))
-                    .map_err(|error| format!("{}：{error}", name.to_string_lossy()))?;
+                let mut child = self.child(&name, delete);
+                while delete && child.as_ref().is_err_and(|e| e.contains("0xc0000043"))
+                    && deadline.is_some_and(|end| std::time::Instant::now() < end) {
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                    child = self.child(&name, true);
+                }
+                if let Err(error) = child.map_err(|error| self.describe_lock(&name, error))
+                    .and_then(|child| child.walk_until(delete, depth + 1, deadline)) {
+                    if delete && error.starts_with("__REVOCATION_NOT_FOUND__") { continue; }
+                    let detail = format!("{}：{error}", name.to_string_lossy());
+                    if !delete || !error.contains("0xc0000043") { return Err(detail); }
+                    blocked.get_or_insert(detail);
+                }
             }
+            if let Some(error) = blocked { return Err(error); }
         }
         if delete {
             let before = self.info()?;
@@ -1039,6 +1102,83 @@ pub(super) fn check(path: &Path) -> Result<(), String> {
 pub(super) fn remove(path: &Path) -> Result<(), String> {
     let entry = Entry::open(path, true)?;
     entry.walk(false, 0)?; // no deletion if the original tree already has links
+    entry.walk(true, 0)
+}
+
+pub(super) fn remove_busy_profile(path: &Path) -> Result<(), String> {
+    let entry = Entry::open(path, true)?;
+    entry.walk(false, 0)?;
+    // Spend the former whole-tree retry budget on the individual blocked entry.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    entry.walk_until(true, 0, Some(deadline))
+}
+
+fn directory_id(entry: &Entry) -> Result<[u64; 3], String> {
+    let info = entry.info()?;
+    let index = (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow);
+    if info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 || index == 0 {
+        return Err("无法识别便携安装目录".into());
+    }
+    let created = (u64::from(info.ftCreationTime.dwHighDateTime) << 32)
+        | u64::from(info.ftCreationTime.dwLowDateTime);
+    Ok([u64::from(info.dwVolumeSerialNumber), index, created])
+}
+
+pub(super) fn portable_directory_id(path: &Path) -> Result<[u64; 3], String> {
+    directory_id(&Entry::open(path, false)?)
+}
+
+pub(super) fn remove_binding_file(path: &Path) -> Result<(), String> {
+    let entry = match Entry::open(path, true) {
+        Ok(entry) => entry,
+        Err(e) if e.starts_with("__REVOCATION_NOT_FOUND__") => return Ok(()),
+        Err(e) => return Err(e),
+    };
+    if entry.info()?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Err("本机 Claude 绑定文件已被目录替换，已保留。".into());
+    }
+    entry.delete_self()
+}
+
+// Keep the verified profile pinned while its registration is detached. A retry
+// can still identify the owner if updating the index fails.
+pub(in crate::app) fn remove_binding_file_if(
+    path: &Path,
+    detach: impl FnOnce(&[u8]) -> Result<bool, String>,
+) -> Result<(), String> {
+    let parent = Entry::open(path.parent().ok_or("Claude 配置目录无效")?, false)?;
+    let name = path.file_name().ok_or("Claude 配置文件名无效")?;
+    let file = parent.child_for_delete_read(name)?;
+    if detach(&file.read_bounded(usize::MAX)?)? {
+        file.remove_regular_file()?;
+    }
+    Ok(())
+}
+
+pub(super) fn remove_managed_version(path: &Path) -> Result<(), String> {
+    let entry = Entry::open(path, true)?;
+    entry.walk(false, 0)?;
+    for name in entry.names()? {
+        if name == "release.json" { continue; }
+        entry.child(&name, true).map_err(|e| entry.describe_lock(&name, e))?
+            .walk(true, 1).map_err(|e| format!("{}：{e}", name.to_string_lossy()))?;
+    }
+    entry.child(OsStr::new("release.json"), true)?.remove_regular_file()?;
+    entry.delete_self()
+}
+
+pub(super) fn remove_empty_directory(path: &Path) -> Result<(), String> {
+    let entry = Entry::open(path, true)?;
+    if entry.info()?.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err("预期清理对象为目录。".into());
+    }
+    entry.delete_self()
+}
+
+pub(super) fn remove_remaining_portable(path: &Path, expected: [u64; 3]) -> Result<(), String> {
+    let entry = Entry::open(path, true)?;
+    if directory_id(&entry)? != expected { return Err("便携目录已被替换，已保留现有文件。".into()); }
+    entry.walk(false, 0)?;
     entry.walk(true, 0)
 }
 

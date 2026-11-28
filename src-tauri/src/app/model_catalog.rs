@@ -1216,18 +1216,7 @@ fn action_report(
     }
 }
 
-#[cfg(test)]
 fn catalog_state_for_home(home: &Path) -> Result<NativeModelCatalogActionReport, AppError> {
-    read_catalog_state(home, None)
-}
-
-#[cfg(windows)]
-fn native_panel_seed() -> Result<Value, AppError> {
-    model_native_probe::native_default_catalog(&uuid::Uuid::new_v4().to_string(), &AtomicBool::new(false),
-        Instant::now() + Duration::from_secs(120)).map_err(|e| engine(format!("读取 Codex 原生模型目录失败（{}）", e.code())))
-}
-
-fn read_catalog_state(home: &Path, load_native: Option<fn() -> Result<Value, AppError>>) -> Result<NativeModelCatalogActionReport, AppError> {
     let _files = FILE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let config = config_path_for(home);
     let catalog = catalog_path_for(home);
@@ -1251,19 +1240,7 @@ fn read_catalog_state(home: &Path, load_native: Option<fn() -> Result<Value, App
         let prepared = PREPARED_NATIVE_CATALOG.lock().unwrap_or_else(|e| e.into_inner());
         let ids = match prepared.as_ref().filter(|(path, _)| path == home) {
             Some((_, seed)) => catalog_model_ids(seed)?,
-            None if load_native.is_some() => {
-                drop(prepared);
-                drop(_files);
-                let seed = load_native.expect("guard requires a native catalog loader")()?;
-                let ids = catalog_model_ids(&seed)?;
-                if ids.is_empty() || ids.iter().collect::<BTreeSet<_>>().len() != ids.len() {
-                    return Err(engine("本机 Codex 原生目录为空或含重复型号"));
-                }
-                *PREPARED_NATIVE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = Some((home.to_owned(), seed));
-                // The native query releases the configuration lock. A concurrent save takes precedence.
-                return read_catalog_state(home, None);
-            }
-            None => Vec::new(),
+            None => current.iter().cloned().collect(),
         };
         return Ok(report(ids, "当前没有启用由管理器添加的上游模型，使用原生模型目录"));
     }
@@ -1279,11 +1256,7 @@ fn read_catalog_state(home: &Path, load_native: Option<fn() -> Result<Value, App
 
 fn catalog_state() -> Result<NativeModelCatalogActionReport, AppError> {
     let home = codex_home_dir().ok_or_else(|| engine("无法确定 Codex 用户目录"))?;
-    #[cfg(windows)]
-    let loader = Some(native_panel_seed as fn() -> Result<Value, AppError>);
-    #[cfg(not(windows))]
-    let loader = None;
-    let mut report = read_catalog_state(&home, loader)?;
+    let mut report = catalog_state_for_home(&home)?;
     if let Some(binding) = usb_guard::authorized_account_binding().ok().flatten() {
         if let Ok(base) = provider_base(&binding.ccswitch.provider_id) {
             report.connection_fingerprint = Some(crate::app::gateway_model_probe::binding_digest(
@@ -5872,6 +5845,30 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "driven by tools/test-single-model-add.py using its loopback gateway"]
+    fn single_target_codex_acceptance() {
+        let root = std::path::PathBuf::from(std::env::var_os("USB_PAIR_TEST_ROOT").unwrap());
+        assert!(root.join("disposable-test-root").is_file());
+        let home = root.join("codex");
+        let model = "gemini-4-neon";
+        if std::env::var("USB_PAIR_TEST_PHASE").unwrap() == "probe" {
+            let port: u16 = std::env::var("USB_PAIR_TEST_PORT").unwrap().parse().unwrap();
+            let client = crate::app::model_probe::ProbeClient::new(&format!("http://127.0.0.1:{port}/v1/"),
+                "fixture-only", std::sync::Arc::new(AtomicBool::new(false)),
+                std::time::Instant::now()+std::time::Duration::from_secs(15)).unwrap();
+            tauri::async_runtime::block_on(client.quick_text_with_effort(model,"fixture","medium")).unwrap();
+            assert_eq!(client.requests_started(), 1);
+            let result = add_tested_model_files_with_validator(&home, model, None, &AtomicBool::new(false),
+                || Ok(true), || Ok(empty_native_catalog()), |_| Ok(()), || {}, || Ok(())).unwrap();
+            assert_eq!(result.status,"applied_restart_pending");
+        } else {
+            let state = catalog_state_for_home(&home).unwrap();
+            assert!(state.model_ids.iter().any(|id| id == model));
+            std::fs::write(root.join("reopened-codex.json"),serde_json::to_vec(&state).unwrap()).unwrap();
+        }
+    }
+
+    #[test]
     fn add_after_reset_reseeds_native_models_and_does_not_restore_cleared_models() {
         let home = CatalogTempHome::new();
         let native = json!({
@@ -5970,10 +5967,10 @@ mod tests {
         let home = CatalogTempHome::new();
         let config = config_path_for(home.path());
         std::fs::write(&config, "model = 'native-test'").unwrap();
-        let first = read_catalog_state(home.path(), Some(|| Ok(json!({"identity":CATALOG_IDENTITY,"models":[{"slug":"native-test"}]})))).unwrap();
+        let first = catalog_state_for_home(home.path()).unwrap();
         assert_eq!(first.model_ids, ["native-test"]);
         assert_eq!(first.default_model.as_deref(), Some("native-test"));
-        let cached = read_catalog_state(home.path(), Some(|| panic!("unexpected second native query"))).unwrap();
+        let cached = catalog_state_for_home(home.path()).unwrap();
         assert_eq!(first, cached);
         assert_eq!(std::fs::read_to_string(config).unwrap(), "model = 'native-test'");
     }

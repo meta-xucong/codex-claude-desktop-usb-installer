@@ -513,6 +513,7 @@ fn retryable_model_catalog_error(error: ProbeError) -> bool {
     matches!(
         error,
         ProbeError::Connect | ProbeError::Network | ProbeError::Timeout | ProbeError::Http
+            | ProbeError::ServiceUnavailable
     )
 }
 

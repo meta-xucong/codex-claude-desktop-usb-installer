@@ -5,7 +5,8 @@
 //! offline signer. Manager-owned runtime directories (`.staging`,
 //! `apps/Codex`, and `apps/.codex-app-manager-staging`) are also excluded from
 //! static release rows because they are created during an authenticated
-//! operation. Every other bundle file must be listed exactly once and match
+//! operation. On user media only the listed release files and manager-owned
+//! runtime paths participate in verification. Every product file must match
 //! its recorded digest. The shared v2 Anchor additionally binds the canonical
 //! non-Payload rows of SHA256SUMS, so replacing the checksum file cannot be
 //! paired with replacement of an immutable bundle file. This module owns the
@@ -83,6 +84,7 @@ pub struct BundleIntegrityReport {
     /// their previous launch behavior.
     pub direct_entry_required: bool,
     pub files_verified: usize,
+    pub(super) manager_digest: String,
     pub payload_path: PathBuf,
     pub payload_sha256: String,
 }
@@ -97,6 +99,8 @@ type FileMetadataLedger = HashMap<String, (String, u64)>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BundleVerificationMode {
     InstalledLaunch,
+    SignedRuntime,
+    RuntimeComponents,
     HashOnly,
     InternalSigned,
     StrictAuthenticode,
@@ -153,37 +157,36 @@ fn ensure_inside_resolved(root_resolved: &Path, path: &Path) -> Result<PathBuf, 
     Ok(resolved)
 }
 
-#[cfg(target_os = "windows")]
+fn metadata_is_reparse(metadata: &fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        metadata.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    metadata.file_type().is_symlink()
+}
+
 fn is_reparse(path: &Path) -> Result<bool, AppError> {
-    use std::os::windows::fs::MetadataExt;
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0000_0400;
     fs::symlink_metadata(path)
-        .map(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-        .map_err(|error| bundle_error(format!("读取重解析属性失败 {}：{error}", path.display())))
+        .map(|metadata| metadata_is_reparse(&metadata))
+        .map_err(|error| bundle_error(format!("读取链接属性失败 {}：{error}", path.display())))
 }
-
-#[cfg(not(target_os = "windows"))]
-fn is_reparse(path: &Path) -> Result<bool, AppError> {
-    Ok(fs::symlink_metadata(path)
-        .map_err(|error| bundle_error(format!("读取链接属性失败 {}：{error}", path.display())))?
-        .file_type()
-        .is_symlink())
-}
-
 /// Check the existing ancestor chain of a bundle-relative path without
 /// walking the whole removable drive.  This closes the junction-at-parent
 /// case for the cheap capability path while keeping check startup bounded.
 fn reject_reparse_ancestors(root: &Path, path: &Path) -> Result<(), AppError> {
-    let original_root = root;
-    let root = fs::canonicalize(original_root)
-        .map_err(|error| bundle_error(format!("解析 bundle 根目录失败：{error}")))?;
+    reject_ancestors_under(root, &canonical_bundle_root(root)?, path)
+}
+
+fn reject_ancestors_under(original_root: &Path, root: &Path, path: &Path) -> Result<(), AppError> {
     let relative = path
         .strip_prefix(original_root)
         .map_err(|_| bundle_error(format!("bundle 路径不得越过根目录：{}", path.display())))?;
     let mut current = root.join(relative);
     loop {
         match fs::symlink_metadata(&current) {
-            Ok(_) if is_reparse(&current)? => {
+            Ok(metadata) if metadata_is_reparse(&metadata) => {
                 return Err(bundle_error(format!(
                     "bundle 路径不得包含重解析点：{}",
                     current.display()
@@ -209,7 +212,46 @@ fn reject_reparse_ancestors(root: &Path, path: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn reject_reparse_tree(root: &Path) -> Result<(), AppError> {
+/// Check only files and directories owned by the USB authorization/installation runtime.
+pub(super) fn verify_runtime_state(root: &Path) -> Result<(), AppError> {
+    if is_reparse(root)? {
+        return Err(bundle_error("bundle 根目录不能是重解析点"));
+    }
+    for name in [LICENSE_FILE, LICENSE_BACKUP, REVOCATION_REGISTRATION_FILE, REVOCATION_STATE_FILE,
+        "apps/Codex", PORTABLE_STAGING_DIR, ".staging", "CodexUsbState"] {
+        let path = root.join(name);
+        reject_reparse_ancestors(root, &path)?;
+        match fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(bundle_error(format!("读取 {name} 失败：{e}"))),
+            Ok(meta) => match name {
+                LICENSE_BACKUP => return Err(bundle_error("发现 usb-license.json.bak 残留")),
+                LICENSE_FILE if !meta.is_file() => return Err(bundle_error("usb-license.json 必须是普通文件")),
+                LICENSE_FILE => {}
+                REVOCATION_REGISTRATION_FILE | REVOCATION_STATE_FILE => validate_mutable_revocation_sidecar(&path)?,
+                _ if !meta.is_dir() => return Err(bundle_error(format!("{name} 必须是目录"))),
+                _ => {}
+            }
+        }
+    }
+    let state = root.join("CodexUsbState");
+    if state.is_dir() {
+        let mut count = 0;
+        for entry in fs::read_dir(state).map_err(|e| bundle_error(e.to_string()))? {
+            let entry = entry.map_err(|e| bundle_error(e.to_string()))?;
+            if crate::app::usb_revocation::is_atomic_state_tmp_name(&entry.file_name().to_string_lossy()) {
+                count += 1;
+                if count > crate::app::usb_revocation::MAX_ATOMIC_STATE_TEMPS {
+                    return Err(bundle_error("授权状态原子临时项超过安全数量上限"));
+                }
+                validate_atomic_state_temp(&entry.path())?;
+            }
+        }
+    }
+    Ok(())
+}
+fn verify_release_tree(root: &Path, listed: &HashSet<String>) -> Result<(), AppError> {
+    let mut atomic_temp_count = 0;
     if is_reparse(root)? {
         return Err(bundle_error(format!(
             "bundle 根目录不能是重解析点：{}",
@@ -239,11 +281,7 @@ fn reject_reparse_tree(root: &Path) -> Result<(), AppError> {
             let entry =
                 entry.map_err(|error| bundle_error(format!("读取 bundle 项失败：{error}")))?;
             let path = entry.path();
-            let relative = path
-                .strip_prefix(root)
-                .map_err(|_| bundle_error(format!("bundle 项逃逸根目录：{}", path.display())))?
-                .to_string_lossy()
-                .replace('\\', "/");
+            let relative = relative_of(root, &path)?;
             if entry
                 .file_name()
                 .to_string_lossy()
@@ -263,18 +301,37 @@ fn reject_reparse_tree(root: &Path) -> Result<(), AppError> {
                     "发现 usb-license.json.bak 残留：{relative}"
                 )));
             }
-            if is_reparse(&path)? {
+            let metadata = entry.metadata().map_err(|error|
+                bundle_error(format!("读取 bundle 项属性失败 {}：{error}", path.display())))?;
+            #[cfg(windows)]
+            let reparse = std::os::windows::fs::MetadataExt::file_attributes(&metadata) & 0x400 != 0;
+            #[cfg(not(windows))]
+            let reparse = metadata.file_type().is_symlink();
+            if reparse {
                 return Err(bundle_error(format!(
                     "bundle 不得包含符号链接或重解析点：{}",
                     path.display()
                 )));
             }
-            if entry
-                .file_type()
-                .map_err(|error| bundle_error(format!("读取 bundle 项类型失败：{error}")))?
-                .is_dir()
-            {
+            if (relative.eq_ignore_ascii_case("apps/Codex") || relative.eq_ignore_ascii_case(".staging")
+                || relative.eq_ignore_ascii_case(PORTABLE_STAGING_DIR)) && !metadata.is_dir() {
+                return Err(bundle_error(format!("{relative} 必须是目录")));
+            }
+            if is_mutable_revocation_sidecar(&relative) {
+                validate_mutable_revocation_sidecar(&path)?;
+            } else if metadata.is_dir() {
                 stack.push(path);
+            } else if is_mutable_runtime_path(&relative)
+                || relative.eq_ignore_ascii_case(SUMS_FILE) || relative.eq_ignore_ascii_case(LICENSE_FILE) {
+                continue;
+            } else if crate::app::usb_revocation::is_atomic_state_tmp_relative(&relative) {
+                atomic_temp_count += 1;
+                if atomic_temp_count > crate::app::usb_revocation::MAX_ATOMIC_STATE_TEMPS {
+                    return Err(bundle_error("授权状态原子临时项超过安全数量上限"));
+                }
+                validate_atomic_state_temp(&path)?;
+            } else if !listed.contains(&relative) {
+                return Err(bundle_error(format!("文件未列入 SHA256SUMS.txt：{relative}")));
             }
         }
     }
@@ -358,7 +415,7 @@ fn is_mutable_runtime_path(relative: &str) -> bool {
 /// files, so allowing an arbitrary subtree here would let a path that the
 /// stable anchor compresses to the same `MUTABLE backup` marker escape the
 /// release contract.
-pub fn validate_backup_layout(
+fn validate_backup_layout(
     root: &Path,
     payload_relative: &str,
     architecture: &str,
@@ -432,6 +489,29 @@ pub fn validate_backup_layout(
     Ok(())
 }
 
+/// Older signed bundles can own one retained MSIX. Only a row in their
+/// manifest conveys ownership; an identically named extra file does not.
+pub(super) fn listed_payload_backup<'a>(
+    paths: impl Iterator<Item = &'a str>,
+    directory: &str,
+    architecture: &str,
+) -> Result<Option<&'a str>, AppError> {
+    let prefix = format!("{directory}/").to_ascii_lowercase();
+    let stem = format!("openai.codex_{architecture}_");
+    let mut backup = None;
+    for path in paths {
+        let lower = path.to_ascii_lowercase();
+        let Some(name) = lower.strip_prefix(&prefix) else { continue };
+        let version = name.strip_prefix(&stem).and_then(|s| s.strip_suffix(".msix"));
+        if backup.is_some() || !version.is_some_and(|v| !v.is_empty() && v.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))) {
+            return Err(bundle_error(format!("清单中的备份路径无效或重复：{path}")));
+        }
+        backup = Some(path);
+    }
+    Ok(backup)
+}
+
 #[cfg(test)]
 fn verify_sums(
     root: &Path,
@@ -449,7 +529,7 @@ fn verify_sums_from_text(
     text: &str,
     metadata_snapshot: Option<(&[u8], &[u8])>,
 ) -> Result<(usize, String, FileMetadataLedger), AppError> {
-    verify_sum_rows(root, payload_relative, allow_missing_targets, text, metadata_snapshot, false)
+    verify_sum_rows(root, payload_relative, allow_missing_targets, text, metadata_snapshot, BundleVerificationMode::HashOnly)
 }
 
 // These exact deployment inputs have a separate content check before use.
@@ -467,8 +547,15 @@ fn install_only_input(relative: &str, payload_relative: &str) -> bool {
         relative,
         "resources/prerequisites/vc_redist.x64.exe"
             | "resources/prerequisites/MicrosoftEdgeWebView2RuntimeInstallerX64.exe"
+            | "resources/ccswitch/CodexSwitch.exe"
             | "payload/claude/Claude-6.28899.2-x64-offline.exe"
             | "payload/claude/claude-code-2.1.328-win32-x64.exe.zst"
+            | "payload/claude/Claude-6.28899.6-x64.exe"
+            | "payload/claude/claude-code-2.1.330.zst"
+            | "payload/claude/Claude-1.4758.0-x64.exe"
+            | "payload/claude/claude-code-2.1.119.zst"
+            | "payload/claude/code-2.1.119.exe"
+            | "payload/claude/Git-2.56.1-64-bit.exe"
     ) {
         return true;
     }
@@ -486,11 +573,35 @@ fn install_only_input(relative: &str, payload_relative: &str) -> bool {
                 | "ffmpeg-n9.0-latest-win64-gpl-shared-9.0.zip"
                 | "ffmpeg-n9.0-latest-win64-lgpl-shared-9.0.zip"
                 | "hyperframes-0.8.134-win-x64-node-modules.zip"
+                | "product-design-dependencies-win-x64.zip"
                 | "node-v22.22.0-win-x64.zip"
                 | "feishu-node-modules.zip"
                 | "python-3.12.10-amd64.exe"
         )
     )
+}
+
+/// Only immutable release rows whose bytes are deferred until their consumer.
+pub(super) fn deferred_input_digest(root: &Path, relative: &str, signed_anchor: &str) -> Result<String, AppError> {
+    if !matches!(relative, "resources/ccswitch/CodexSwitch.exe"
+        | "content/codex-starter-kit/runtime/bundled/product-design-dependencies-win-x64.zip") {
+        return Err(bundle_error("该路径不是延后校验的发布文件"));
+    }
+    for name in [ROOT_MANIFEST, USB_MANIFEST, SUMS_FILE, relative] {
+        reject_reparse_ancestors(root, &root.join(name))?;
+    }
+    let manifest = read_bounded_file(&root.join(ROOT_MANIFEST), MAX_MANIFEST_BYTES, ROOT_MANIFEST)?;
+    let usb = read_bounded_file(&root.join(USB_MANIFEST), MAX_MANIFEST_BYTES, USB_MANIFEST)?;
+    let sums = read_bounded_file(&root.join(SUMS_FILE), MAX_SHA_SUMS_BYTES, SUMS_FILE)?;
+    let anchor = codex_usb_license::stable_anchor_sha256_from_bytes(&manifest, &usb, &sums)
+        .map_err(|e| bundle_error(e.to_string()))?;
+    if !anchor.eq_ignore_ascii_case(signed_anchor) { return Err(bundle_error("使用组件时 U 盘清单已变化")); }
+    let text = std::str::from_utf8(&sums).map_err(|e| bundle_error(e.to_string()))?;
+    text.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let digest = fields.next()?;
+        (fields.next() == Some(relative) && fields.next().is_none()).then(|| digest.to_ascii_lowercase())
+    }).ok_or_else(|| bundle_error(format!("发布清单缺少组件：{relative}")))
 }
 
 fn verify_sum_rows(
@@ -499,14 +610,16 @@ fn verify_sum_rows(
     allow_missing_targets: Option<&HashSet<String>>,
     text: &str,
     metadata_snapshot: Option<(&[u8], &[u8])>,
-    installed_launch: bool,
+    mode: BundleVerificationMode,
 ) -> Result<(usize, String, FileMetadataLedger), AppError> {
     let root_resolved = canonical_bundle_root(root)?;
+    let user_media = matches!(mode, BundleVerificationMode::InstalledLaunch
+        | BundleVerificationMode::SignedRuntime | BundleVerificationMode::RuntimeComponents);
+    let mut checked_parents = HashSet::new();
     let mut deferred = 0usize;
     let mut listed = HashSet::<String>::new();
     let mut ledger = FileMetadataLedger::new();
     let mut payload_sha = None;
-    let mut atomic_temp_count = 0usize;
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let mut parts = line.split_whitespace();
         let expected = parts
@@ -552,19 +665,35 @@ fn verify_sum_rows(
             }
         }
         let path = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let media_metadata = if user_media {
+            if let Some(parent) = path.parent() {
+                if checked_parents.insert(parent.to_path_buf()) {
+                    reject_ancestors_under(root, &root_resolved, parent)?;
+                }
+            }
+            match fs::symlink_metadata(&path) {
+                Ok(metadata) if metadata_is_reparse(&metadata) => return Err(bundle_error(format!("清单文件不能是重解析点：{relative}"))),
+                Ok(metadata) if metadata.is_file() => Some(metadata),
+                Ok(_) => return Err(bundle_error(format!("SHA 清单文件不存在：{relative}"))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                Err(e) => return Err(bundle_error(format!("读取 {relative} 失败：{e}"))),
+            }
+        } else { None };
         let allowed_missing = allow_missing_targets.is_some_and(|targets| {
             targets
                 .iter()
                 .any(|target| target.eq_ignore_ascii_case(&relative))
         }) && !path.exists();
+        let deferred_input = mode == BundleVerificationMode::InstalledLaunch && install_only_input(&relative, payload_relative);
         let actual = if allowed_missing {
             expected.to_ascii_lowercase()
         } else {
-            if !path.is_file() {
+            let is_file = if user_media { media_metadata.is_some() } else { path.is_file() };
+            if !is_file {
                 return Err(bundle_error(format!("SHA 清单文件不存在：{relative}")));
             }
             let path = ensure_inside_resolved(&root_resolved, &path)?;
-            if installed_launch && install_only_input(&relative, payload_relative) {
+            if deferred_input {
                 deferred += 1;
                 // Compare signed manifest declarations below, not a claimed content verification.
                 expected.to_ascii_lowercase()
@@ -577,6 +706,8 @@ fn verify_sum_rows(
         }
         let size = if allowed_missing {
             0
+        } else if let Some(metadata) = media_metadata.filter(|_| deferred_input) {
+            metadata.len()
         } else {
             fs::metadata(&path)
                 .map_err(|error| {
@@ -590,60 +721,10 @@ fn verify_sum_rows(
         }
     }
 
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(directory) = stack.pop() {
-        for entry in fs::read_dir(&directory)
-            .map_err(|error| bundle_error(format!("枚举 SHA 范围失败：{error}")))?
-        {
-            let entry =
-                entry.map_err(|error| bundle_error(format!("读取 SHA 范围失败：{error}")))?;
-            let path = entry.path();
-            let relative = relative_of(root, &path)?;
-            let file_type = entry
-                .file_type()
-                .map_err(|error| bundle_error(format!("读取 SHA 范围类型失败：{error}")))?;
-            if relative.eq_ignore_ascii_case("apps/codex") && !file_type.is_dir() {
-                return Err(bundle_error("apps/Codex 必须是目录"));
-            }
-            if relative.eq_ignore_ascii_case(".staging") && !file_type.is_dir() {
-                return Err(bundle_error(".staging 必须是目录"));
-            }
-            if relative.eq_ignore_ascii_case(PORTABLE_STAGING_DIR) && !file_type.is_dir() {
-                return Err(bundle_error("apps/.codex-app-manager-staging 必须是目录"));
-            }
-            if is_mutable_revocation_sidecar(&relative) {
-                validate_mutable_revocation_sidecar(&path)?;
-                continue;
-            }
-            if is_mutable_runtime_path(&relative) {
-                if file_type.is_dir() {
-                    continue;
-                }
-                continue;
-            }
-            if file_type.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if relative.eq_ignore_ascii_case(SUMS_FILE)
-                || relative.eq_ignore_ascii_case(LICENSE_FILE)
-            {
-                continue;
-            }
-            if crate::app::usb_revocation::is_atomic_state_tmp_relative(&relative) {
-                atomic_temp_count += 1;
-                if atomic_temp_count > crate::app::usb_revocation::MAX_ATOMIC_STATE_TEMPS {
-                    return Err(bundle_error("授权状态原子临时项超过安全数量上限"));
-                }
-                validate_atomic_state_temp(&path)?;
-                continue;
-            }
-            if !listed.contains(&relative) {
-                return Err(bundle_error(format!(
-                    "文件未列入 SHA256SUMS.txt：{relative}"
-                )));
-            }
-        }
+    if user_media {
+        verify_runtime_state(root)?;
+    } else {
+        verify_release_tree(root, &listed)?;
     }
     Ok((
         listed.len() - deferred,
@@ -847,11 +928,6 @@ fn verify_manifest_contract(
     if !payload_relative.to_ascii_lowercase().ends_with(".msix") {
         return Err(bundle_error("payload.path 必须指向 MSIX"));
     }
-    let architecture = manifest
-        .get("architecture")
-        .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| bundle_error("root manifest 缺少 architecture"))?;
-    validate_backup_layout(root, &payload_relative, architecture)?;
     let payload = root.join(payload_relative.replace('/', std::path::MAIN_SEPARATOR_STR));
     if payload.exists() {
         let _ = ensure_inside(root, &payload)?;
@@ -1072,7 +1148,7 @@ fn verify_cross_file_metadata(
     payload_sha256: &str,
     ledger: &FileMetadataLedger,
     allow_missing_payload: bool,
-) -> Result<(), AppError> {
+) -> Result<String, AppError> {
     let document_schema = required_u64(manifest, "/schemaVersion")?;
     if !matches!(document_schema, 2 | 3) {
         return Err(bundle_error("root manifest schemaVersion 必须是 2 或 3"));
@@ -1145,7 +1221,7 @@ fn verify_cross_file_metadata(
         "CodexDesktopSetup.exe",
     )?;
 
-    let _ = verify_file_metadata(
+    let (manager_digest, _) = verify_file_metadata(
         root,
         ledger,
         required_value(usb_manifest, "/manager")?,
@@ -1169,12 +1245,13 @@ fn verify_cross_file_metadata(
         .find(|(relative, _)| relative.eq_ignore_ascii_case("ccswitch/CodexSwitch.exe"))
         .map(|(_, value)| value.clone())
         .ok_or_else(|| bundle_error("SHA 清单缺少 CCSwitch 文件"))?;
-    let (embedded_hash, _) = ledger
+    let (embedded_hash, embedded_size) = ledger
         .iter()
         .find(|(relative, _)| relative.eq_ignore_ascii_case("resources/ccswitch/CodexSwitch.exe"))
         .map(|(_, value)| value.clone())
         .ok_or_else(|| bundle_error("SHA 清单缺少 CCSwitch 内嵌文件"))?;
-    if !ccswitch_hash.eq_ignore_ascii_case(&embedded_hash)
+    if embedded_size != ccswitch_size
+        || !ccswitch_hash.eq_ignore_ascii_case(&embedded_hash)
         || !ccswitch_hash.eq_ignore_ascii_case(&required_hash(ccswitch, "/sha256")?)
         || ccswitch_size != required_u64(ccswitch, "/size")?
     {
@@ -1209,7 +1286,7 @@ fn verify_cross_file_metadata(
     if !webview_hash.eq_ignore_ascii_case(&expected_runtime_hash("webview")) {
         return Err(bundle_error("WebView2 runtime hash 不是固定发布输入"));
     }
-    Ok(())
+    Ok(manager_digest)
 }
 
 fn verify_formal_signing_binding(usb_manifest: &serde_json::Value) -> Result<(), AppError> {
@@ -1362,7 +1439,10 @@ fn verify_bundle_integrity_mode(
             root.display()
         )));
     }
-    reject_reparse_tree(root)?;
+    if is_reparse(root)? { return Err(bundle_error("bundle 根目录不能是重解析点")); }
+    for name in [ROOT_MANIFEST, USB_MANIFEST, SUMS_FILE] {
+        reject_reparse_ancestors(root, &root.join(name))?;
+    }
     let (
         anchor_schema,
         direct_entry_required,
@@ -1373,6 +1453,13 @@ fn verify_bundle_integrity_mode(
         manifest_bytes,
         usb_manifest_bytes,
     ) = verify_manifest_contract(root, false)?;
+    let architecture = required_string(&manifest, "/architecture")?;
+    if !matches!(architecture, "x64" | "arm64") {
+        return Err(bundle_error("不支持的载荷架构"));
+    }
+    if matches!(mode, BundleVerificationMode::InternalSigned | BundleVerificationMode::StrictAuthenticode | BundleVerificationMode::HashOnly) {
+        validate_backup_layout(root, &payload_relative, architecture)?;
+    }
     let checksum_bytes = read_bounded_file(&root.join(SUMS_FILE), MAX_SHA_SUMS_BYTES, SUMS_FILE)?;
     let checksum_text = String::from_utf8(checksum_bytes.clone())
         .map_err(|error| bundle_error(format!("{SUMS_FILE} 不是 UTF-8：{error}")))?;
@@ -1382,9 +1469,13 @@ fn verify_bundle_integrity_mode(
         None,
         &checksum_text,
         Some((&manifest_bytes, &usb_manifest_bytes)),
-        mode == BundleVerificationMode::InstalledLaunch,
+        mode,
     )?;
-    verify_cross_file_metadata(
+    let backup_dir = payload_relative.rsplit_once('/').map_or_else(|| "_backup".to_owned(), |(dir, _)| format!("{dir}/_backup"));
+    if let Some(backup) = listed_payload_backup(ledger.keys().map(String::as_str), &backup_dir, architecture)? {
+        if ledger[backup].1 == 0 { return Err(bundle_error("清单中的备份文件为空")); }
+    }
+    let manager_digest = verify_cross_file_metadata(
         root,
         &manifest,
         &usb_manifest,
@@ -1402,8 +1493,8 @@ fn verify_bundle_integrity_mode(
                 verify_external_authenticode(root, &payload_path)?;
             }
         }
-        BundleVerificationMode::HashOnly => {}
-        BundleVerificationMode::InternalSigned => {
+        BundleVerificationMode::HashOnly | BundleVerificationMode::RuntimeComponents => {}
+        BundleVerificationMode::InternalSigned | BundleVerificationMode::SignedRuntime => {
             verify_formal_signing_binding(&usb_manifest)?;
             verify_external_authenticode(root, &payload_path)?;
         }
@@ -1423,6 +1514,7 @@ fn verify_bundle_integrity_mode(
         anchor_schema,
         anchor_sha256,
         direct_entry_required,
+        manager_digest,
         files_verified,
         payload_path,
         payload_sha256,
@@ -1452,7 +1544,10 @@ fn verify_revocation_recovery_bundle_with_observer(
     fingerprint: &crate::app::usb_guard::UsbFingerprint,
     observe: impl FnOnce(&Path) -> Result<crate::app::usb_guard::UsbObservation, AppError>,
 ) -> Result<BundleIntegrityReport, AppError> {
-    reject_reparse_tree(root)?;
+    verify_runtime_state(root)?;
+    for name in [ROOT_MANIFEST, USB_MANIFEST, SUMS_FILE] {
+        reject_reparse_ancestors(root, &root.join(name))?;
+    }
     if !root.is_dir() {
         return Err(bundle_error("作废恢复时 Bundle 根目录不可用"));
     }
@@ -1547,14 +1642,16 @@ fn verify_revocation_recovery_bundle_with_observer(
             allowed_missing.insert(normalized.to_ascii_lowercase());
         }
     }
-    let (files_verified, payload_sha256, ledger) = verify_sums_from_text(
+    let (files_verified, payload_sha256, ledger) = verify_sum_rows(
         root,
         &payload_relative,
         Some(&allowed_missing),
         &sums,
         Some((&manifest_bytes, &usb_manifest_bytes)),
+        BundleVerificationMode::RuntimeComponents,
     )?;
-    verify_cross_file_metadata(
+    listed_payload_backup(ledger.keys().map(String::as_str), &backup_directory, architecture)?;
+    let manager_digest = verify_cross_file_metadata(
         root,
         &manifest,
         &usb_manifest,
@@ -1579,6 +1676,7 @@ fn verify_revocation_recovery_bundle_with_observer(
         anchor_schema,
         anchor_sha256,
         direct_entry_required,
+        manager_digest,
         files_verified,
         payload_path,
         payload_sha256,
@@ -1619,7 +1717,7 @@ fn validate_recovery_authorization(
 
 /// Verify the complete immutable release tree using the legacy boolean API.
 /// `true` remains the strict certificate mode for callers that explicitly ask
-/// for it; formal USB runtime paths use `verify_signed_internal_bundle` below.
+/// for it; formal USB runtime paths use `verify_signed_runtime_bundle` below.
 pub fn verify_bundle_integrity(
     root: &Path,
     enforce_authenticode: bool,
@@ -1641,9 +1739,21 @@ pub fn verify_signed_internal_bundle(root: &Path) -> Result<BundleIntegrityRepor
     verify_bundle_integrity_mode(root, BundleVerificationMode::InternalSigned)
 }
 
+pub(super) fn verify_signed_runtime_bundle(root: &Path) -> Result<BundleIntegrityReport, AppError> {
+    verify_bundle_integrity_mode(root, BundleVerificationMode::SignedRuntime)
+}
+
+pub(super) fn verify_runtime_components(root: &Path) -> Result<BundleIntegrityReport, AppError> {
+    verify_bundle_integrity_mode(root, BundleVerificationMode::RuntimeComponents)
+}
+
 /// Return only the fields consumed by launch. A scoped check is never a full release report.
+pub(super) fn verify_manager_open(root: &Path) -> Result<BundleIntegrityReport, AppError> {
+    verify_bundle_integrity_mode(root, BundleVerificationMode::InstalledLaunch)
+}
+
 pub(super) fn verify_installed_launch(root: &Path) -> Result<(String, bool), AppError> {
-    let report = verify_bundle_integrity_mode(root, BundleVerificationMode::InstalledLaunch)?;
+    let report = verify_manager_open(root)?;
     Ok((report.anchor_sha256, report.direct_entry_required))
 }
 
@@ -1811,6 +1921,29 @@ mod tests {
     }
 
     #[test]
+    fn user_files_are_ignored_but_release_files_must_match() {
+        let root = std::env::temp_dir().join(format!("usb-user-files-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(root.join("resources/project")).unwrap();
+        let setup = "CodexDesktopSetup.exe";
+        fs::write(root.join(setup), b"setup fixture").unwrap();
+        let sums = format!("{}  {setup}\n", hash_and_size(&root.join(setup)).unwrap().0);
+        let check = |mode| verify_sum_rows(&root, setup, None, &sums, None, mode);
+        for path in ["其他快捷方式.lnk", "CodexDesktopSetup - 快捷方式.lnk", "resources/project/合同.docx",
+                     "resources/project/usb-license.json", "resources/tool.exe"] {
+            fs::write(root.join(path), b"personal file").unwrap();
+        }
+        for mode in [BundleVerificationMode::InstalledLaunch, BundleVerificationMode::SignedRuntime,
+            BundleVerificationMode::RuntimeComponents] {
+            assert_eq!(check(mode).unwrap().0, 1);
+        }
+        assert!(check(BundleVerificationMode::InternalSigned).is_err());
+        fs::write(root.join(setup), b"changed").unwrap();
+        assert!(check(BundleVerificationMode::InstalledLaunch).unwrap_err().to_string().contains("SHA 不匹配"));
+        fs::remove_file(root.join(setup)).unwrap();
+        assert!(check(BundleVerificationMode::SignedRuntime).is_err());
+        fs::remove_dir_all(&root).unwrap();
+    }
+    #[test]
     fn resolved_release_root_accepts_children_but_rejects_a_similarly_named_sibling() {
         let fixture = std::env::temp_dir().join(format!("usb-path-boundary-{}", uuid::Uuid::new_v4()));
         let root = fixture.join("release");
@@ -1826,6 +1959,43 @@ mod tests {
     }
 
     #[test]
+    fn deferred_inputs_use_the_signed_rows_even_if_the_archive_and_its_checksum_are_replaced() {
+        let root = std::env::temp_dir().join(format!("usb-deferred-{}", uuid::Uuid::new_v4()));
+        let archive = "content/codex-starter-kit/runtime/bundled/product-design-dependencies-win-x64.zip";
+        let fallback = "resources/ccswitch/CodexSwitch.exe";
+        let payload = "payload/OpenAI.Codex_x64.msix";
+        let capability = serde_json::json!({"schemaVersion": 3,"anchorSchema": 3});
+        let manifest = serde_json::json!({"payload":{"path":payload},"updateCapability":capability});
+        let usb = serde_json::json!({"updateCapability":capability});
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(ROOT_MANIFEST), manifest.to_string()).unwrap();
+        fs::write(root.join(USB_MANIFEST), usb.to_string()).unwrap();
+        let mut rows = String::new();
+        for name in [ROOT_MANIFEST, USB_MANIFEST, payload, archive, fallback] {
+            let file = root.join(name);
+            if !file.is_file() {
+                fs::create_dir_all(file.parent().unwrap()).unwrap();
+                fs::write(&file, name).unwrap();
+            }
+            rows.push_str(&format!("{}  {name}\n", sha256_file(&file).unwrap()));
+        }
+        fs::write(root.join(SUMS_FILE), &rows).unwrap();
+        let anchor = codex_usb_license::stable_anchor_sha256(&root).unwrap();
+        for name in [archive, fallback] {
+            let file = root.join(name);
+            let expected = deferred_input_digest(&root, name, &anchor).unwrap();
+            assert_eq!(sha256_file(&file).unwrap(), expected);
+            fs::write(&file, b"damaged").unwrap();
+            let actual = sha256_file(&file).unwrap();
+            assert_ne!(actual, deferred_input_digest(&root, name, &anchor).unwrap());
+            fs::write(root.join(SUMS_FILE), rows.replace(&expected, &actual)).unwrap();
+            assert!(deferred_input_digest(&root, name, &anchor).is_err());
+            fs::write(root.join(SUMS_FILE), &rows).unwrap();
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn installed_open_defers_only_audited_deployment_inputs() {
         let root = std::env::temp_dir().join(format!("usb-open-{}", uuid::Uuid::new_v4()));
         let payload = "payload/OpenAI.Codex_x64.msix";
@@ -1835,8 +2005,24 @@ mod tests {
         let desktop = "payload/claude/Claude-6.28899.2-x64-offline.exe";
         let code = "payload/claude/claude-code-2.1.328-win32-x64.exe.zst";
         let worker = "payload/claude/claude-desktop-worker.ps1";
+        let design = "content/codex-starter-kit/runtime/bundled/product-design-dependencies-win-x64.zip";
+        let backup_switch = "resources/ccswitch/CodexSwitch.exe";
+        let active_switch = "ccswitch/CodexSwitch.exe";
+        let deferred = [
+            payload, browser, desktop, code, design, backup_switch,
+            "payload/claude/Claude-6.28899.6-x64.exe",
+            "payload/claude/claude-code-2.1.330.zst",
+            "payload/claude/Claude-1.4758.0-x64.exe",
+            "payload/claude/claude-code-2.1.119.zst",
+            "payload/claude/code-2.1.119.exe",
+            "payload/claude/Git-2.56.1-64-bit.exe",
+        ];
+        let immediate = [
+            active_switch, worker, unknown, "CodexEntryShim.exe",
+            "payload/claude/claude-desktop-stage.ps1", "payload/claude/unlisted-version.exe",
+        ];
         let mut rows = String::new();
-        for name in [payload, browser, desktop, code, worker, unknown, "CodexEntryShim.exe"] {
+        for name in deferred.into_iter().chain(immediate) {
             let path = root.join(name);
             fs::create_dir_all(path.parent().unwrap()).unwrap();
             fs::write(&path, b"valid input").unwrap();
@@ -1854,22 +2040,23 @@ mod tests {
             "content/codex-starter-kit/runtime/bundled/python-wheels/check.ps1",
             payload
         ));
-        assert!(!install_only_input(
+        assert!(install_only_input(
             "content/codex-starter-kit/runtime/bundled/product-design-dependencies-win-x64.zip",
             payload
         ));
-        let check = |launch| verify_sum_rows(&root, payload, None, &rows, None, launch);
-        assert!(!install_only_input("payload/claude/unlisted-version.exe", payload));
-        assert_eq!(check(false).unwrap().0, 7);
-        for name in [payload, browser, desktop, code] {
+        let check = |mode| verify_sum_rows(&root, payload, None, &rows, None, mode);
+        assert_eq!(check(BundleVerificationMode::SignedRuntime).unwrap().0, deferred.len() + immediate.len());
+        for name in deferred {
             fs::write(root.join(name), b"bad content").unwrap();
-            assert_eq!(check(true).unwrap().0, 3);
-            assert!(check(false).unwrap_err().to_string().contains(name));
+            assert_eq!(check(BundleVerificationMode::InstalledLaunch).unwrap().0, immediate.len());
+            for mode in [BundleVerificationMode::SignedRuntime, BundleVerificationMode::HashOnly] {
+                assert!(check(mode).unwrap_err().to_string().contains(name));
+            }
             fs::write(root.join(name), b"valid input").unwrap();
         }
-        for name in [worker, unknown, "CodexEntryShim.exe"] {
+        for name in immediate {
             fs::write(root.join(name), b"bad content").unwrap();
-            assert!(check(true).unwrap_err().to_string().contains(name));
+            assert!(check(BundleVerificationMode::InstalledLaunch).unwrap_err().to_string().contains(name));
             fs::write(root.join(name), b"valid input").unwrap();
         }
         fs::remove_dir_all(root).unwrap();
@@ -1882,10 +2069,10 @@ mod tests {
         let rows = read_sums_text(&root).unwrap();
         let payload = "payload/OpenAI.Codex_x64.msix";
         let start = std::time::Instant::now();
-        let full = verify_sum_rows(&root, payload, None, &rows, None, false).unwrap();
+        let full = verify_sum_rows(&root, payload, None, &rows, None, BundleVerificationMode::HashOnly).unwrap();
         let full_elapsed = start.elapsed();
         let start = std::time::Instant::now();
-        let open = verify_sum_rows(&root, payload, None, &rows, None, true).unwrap();
+        let open = verify_sum_rows(&root, payload, None, &rows, None, BundleVerificationMode::InstalledLaunch).unwrap();
         assert_eq!(full.1, open.1);
         assert_eq!(full.2, open.2);
         let deferred: Vec<_> = full
@@ -1901,6 +2088,11 @@ mod tests {
             deferred.iter().map(|(_, entry)| entry.1).sum::<u64>(),
             start.elapsed()
         );
+        let anchor = codex_usb_license::stable_anchor_sha256(&root).unwrap();
+        for name in ["resources/ccswitch/CodexSwitch.exe",
+            "content/codex-starter-kit/runtime/bundled/product-design-dependencies-win-x64.zip"] {
+            assert_eq!(deferred_input_digest(&root, name, &anchor).unwrap(), full.2[name].0);
+        }
     }
 
     #[test]

@@ -160,13 +160,10 @@ impl<'a> ProbeClient<'a> {
                         ProbeError::Network
                     }
                 })?;
-                diag.request(
-                    response
-                        .headers()
-                        .get("x-request-id")
-                        .and_then(|v| v.to_str().ok()),
-                );
                 let status = response.status().as_u16();
+                diag.http(status, response.headers());
+                if status == 429 { return Err(ProbeError::RateLimited); }
+                if status == 503 { return Err(ProbeError::ServiceUnavailable); }
                 if matches!(status, 401 | 403) {
                     return Err(ProbeError::Unauthorized);
                 }
@@ -1127,6 +1124,8 @@ mod tests {
             ProbeError::Timeout,
             ProbeError::Unauthorized,
             ProbeError::Http,
+            ProbeError::RateLimited,
+            ProbeError::ServiceUnavailable,
             ProbeError::Http400,
             ProbeError::Incomplete,
         ] {

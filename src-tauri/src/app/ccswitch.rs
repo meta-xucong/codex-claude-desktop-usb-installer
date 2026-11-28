@@ -480,6 +480,13 @@ fn verify_source_executable(source: &Path) -> Result<(), AppError> {
             "CCSwitch manifest 中的 sha256 无效".to_string(),
         ));
     }
+    if source.ends_with("resources/ccswitch/CodexSwitch.exe") {
+        if let Some(signed) = super::usb_guard::deferred_usb_digest(source, "resources/ccswitch/CodexSwitch.exe")? {
+            if !signed.eq_ignore_ascii_case(expected) {
+                return Err(AppError::Engine("CCSwitch 备用程序清单与当前签名发布不符".into()));
+            }
+        }
+    }
     let actual = sha256_file(source)?;
     if !actual.eq_ignore_ascii_case(expected) {
         return Err(AppError::Engine(format!(

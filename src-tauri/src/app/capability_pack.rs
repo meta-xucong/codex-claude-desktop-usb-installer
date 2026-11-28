@@ -1616,6 +1616,23 @@ pub fn install_product_design_plugin(app: &AppHandle) -> Result<u32, AppError> {
             "U 盘安装包缺少离线 Product Design 安装脚本".to_string(),
         ));
     }
+    #[cfg(windows)]
+    let _archive_pin = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const RELATIVE: &str = "runtime/bundled/product-design-dependencies-win-x64.zip";
+        let archive = pack_root.join(RELATIVE);
+        let release_path = "content/codex-starter-kit/runtime/bundled/product-design-dependencies-win-x64.zip";
+        let pin = super::uninstall_cleanup::pin_readonly_path(&archive).map_err(AppError::Engine)?;
+        let file = OpenOptions::new().read(true).share_mode(1).open(&archive)
+            .map_err(|e| AppError::Engine(format!("无法读取 Product Design 离线依赖：{e}")))?;
+        if let Some(expected) = super::usb_guard::deferred_usb_digest(&archive, release_path)? {
+            let actual = codex_win_engine::sha256_file(&archive).map_err(|e| AppError::Engine(e.to_string()))?;
+            if !actual.eq_ignore_ascii_case(&expected) {
+                return Err(AppError::Engine("Product Design 离线依赖与签名发布清单不符".into()));
+            }
+        }
+        (pin, file)
+    };
     let mut command = Command::new(super::runtime::windows_powershell()?);
     command.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"]);
     command

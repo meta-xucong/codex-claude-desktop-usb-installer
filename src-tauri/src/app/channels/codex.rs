@@ -30,6 +30,7 @@ use crate::app::update_channel::{
     UpdateContext, UpdateInfo,
 };
 use crate::errors::AppError;
+use crate::app::usb_guard::{self, UpdateCheckIdentity};
 
 pub const DEFAULT_CODEX_PAYLOAD_REPO: &str = "Wangnov/codex-app-mirror";
 
@@ -1532,7 +1533,6 @@ fn require_capability_impl(
     // The stable anchor has a mutable backup marker, but the physical backup
     // slot still has a strict shape. Enforce it in the cheap capability path
     // so check cannot offer an update that apply will reject later.
-    crate::app::usb_bundle::validate_backup_layout(bundle_root, &payload_relative, &architecture)?;
     if usb_manifest
         .pointer("/codexInstaller/payload")
         .and_then(serde_json::Value::as_str)
@@ -1778,42 +1778,20 @@ pub(crate) fn pending_transaction_dirs(bundle_root: &Path) -> Result<Vec<PathBuf
         .map_err(|error| AppError::Engine(format!("读取事务目录失败: {error}")))?
     {
         let entry = entry.map_err(|error| AppError::Engine(format!("读取事务项失败: {error}")))?;
-        if entry
-            .file_type()
-            .map_err(|error| AppError::Engine(error.to_string()))?
-            .is_dir()
-        {
-            reject_reparse_chain(&entry.path())?;
-            if !entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(TRANSACTION_PREFIX)
-            {
-                return Err(AppError::Engine("发现未知事务目录，拒绝继续".to_string()));
-            }
-            result.push(entry.path());
-        } else if entry
-            .file_type()
-            .map_err(|error| AppError::Engine(error.to_string()))?
-            .is_file()
-            && parse_owner_sidecar_name(&entry.file_name().to_string_lossy()).is_some()
-        {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if let Some(id) = parse_owner_sidecar_name(&name) {
             reject_reparse_chain(&entry.path())?;
             let bytes = read_bounded_transaction_state_file(&entry.path())?
-                .ok_or_else(|| AppError::Engine("owner sidecar 在读取期间消失".to_string()))?;
+                .ok_or_else(|| AppError::Engine("owner sidecar 在读取期间消失".into()))?;
             let owner: TransactionOwner = serde_json::from_slice(&bytes)
                 .map_err(|error| AppError::Engine(format!("事务 owner sidecar 无效：{error}")))?;
-            let sidecar_id = parse_owner_sidecar_name(&entry.file_name().to_string_lossy())
-                .expect("checked exact owner sidecar name");
-            if owner.transaction_id != sidecar_id {
-                return Err(AppError::Engine(
-                    "事务 owner sidecar 与其文件名 ID 不一致".to_string(),
-                ));
+            if owner.transaction_id != id {
+                return Err(AppError::Engine("事务 owner sidecar 与其文件名 ID 不一致".into()));
             }
-        } else {
-            return Err(AppError::Engine(
-                "事务目录包含未知文件，拒绝继续".to_string(),
-            ));
+        } else if parse_transaction_dir_name(&name).is_some() {
+            reject_reparse_chain(&entry.path())?;
+            result.push(entry.path());
         }
     }
     Ok(result)
@@ -3045,6 +3023,7 @@ fn sha256_bytes(bytes: &[u8]) -> String {
         .collect()
 }
 
+#[cfg(test)]
 fn collect_files(
     root: &Path,
     current_relative: &str,
@@ -3117,6 +3096,7 @@ fn collect_files(
     Ok(())
 }
 
+#[cfg(test)]
 fn build_sha256_sums(
     root: &Path,
     overrides: &BTreeMap<String, Vec<u8>>,
@@ -3156,11 +3136,7 @@ fn verify_sha256_sums(
     verify_sha256_sums_with_digests(root, sums, overrides).map(|_| ())
 }
 
-fn verify_sha256_sums_with_digests(
-    root: &Path,
-    sums: &[u8],
-    overrides: &BTreeMap<String, Vec<u8>>,
-) -> Result<BTreeMap<String, String>, AppError> {
+fn checksum_rows(sums: &[u8]) -> Result<BTreeMap<String, String>, AppError> {
     let text = std::str::from_utf8(sums)
         .map_err(|error| AppError::Engine(format!("SHA256SUMS 不是 UTF-8: {error}")))?;
     let mut listed = BTreeMap::new();
@@ -3183,6 +3159,15 @@ fn verify_sha256_sums_with_digests(
         }
         listed.insert(relative, hash.to_ascii_lowercase());
     }
+    Ok(listed)
+}
+
+fn verify_sha256_sums_with_digests(
+    root: &Path,
+    sums: &[u8],
+    overrides: &BTreeMap<String, Vec<u8>>,
+) -> Result<BTreeMap<String, String>, AppError> {
+    let listed = checksum_rows(sums)?;
     let mut verified = BTreeMap::new();
     for (relative, expected_hash) in &listed {
         let path = root.join(relative.replace('/', std::path::MAIN_SEPARATOR_STR));
@@ -3205,20 +3190,7 @@ fn verify_sha256_sums_with_digests(
         // reading the same large payload a second time.
         verified.insert(relative.clone(), actual);
     }
-    let mut files = Vec::new();
-    collect_files(root, "", &mut files)?;
-    for path in files {
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|error| AppError::Engine(error.to_string()))?
-            .to_string_lossy()
-            .replace('\\', "/");
-        if !listed.contains_key(&relative) {
-            return Err(AppError::Engine(format!(
-                "文件未列入 SHA256SUMS：{relative}"
-            )));
-        }
-    }
+    crate::app::usb_bundle::verify_runtime_state(root)?;
     Ok(verified)
 }
 
@@ -3397,97 +3369,93 @@ fn clear_writer_artifacts(bundle_root: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-pub fn check(ctx: &UpdateContext) -> Result<Option<UpdateInfo>, AppError> {
-    check_inner(ctx, false)
-}
-
-/// Read-only update check for the single missing-payload reactivation state.
-/// It is not exposed as a renderer flag: both this function and its command
-/// caller independently require the signed USB recovery gate.
-pub fn check_reinstall(ctx: &UpdateContext) -> Result<Option<UpdateInfo>, AppError> {
-    check_inner(ctx, true)
-}
-
-fn check_inner(
-    ctx: &UpdateContext,
-    reactivation_reinstall: bool,
-) -> Result<Option<UpdateInfo>, AppError> {
-    let initial_reinstall_authorization = if reactivation_reinstall {
-        Some(
-            crate::app::usb_guard::require_signed_codex_reinstall_bundle(
-                "codex-payload-reinstall-check-inner",
-            )?,
-        )
-    } else {
-        None
-    };
-    require_windows()?;
-    let mut deferred_cleanup = None;
-    let checked_license_digest = {
-        let _operation = CODEX_UPDATE_LOCK
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let initial_authorization = if reactivation_reinstall {
-            Some(
-                initial_reinstall_authorization
-                    .expect("reactivation check produced an authorization"),
-            )
-        } else {
-            crate::app::usb_guard::require_signed_codex_bundle(
-                "codex-payload-check-transaction-lock",
-            )?
-        };
-        let _transaction_guard = if let Some(initial) = initial_authorization.as_ref() {
-            let guard = crate::app::usb_revocation::acquire_codex_update_transaction_lock(
-                &initial.installation_id,
-            )
-            .map_err(|error| AppError::Engine(format!("无法锁定 USB 安装事务：{error}")))?;
-            let current = if reactivation_reinstall {
-                match crate::app::usb_guard::require_signed_codex_reinstall_bundle_deferred(
-                    "codex-payload-reinstall-check-lock-recheck",
-                )? {
-                    crate::app::usb_guard::ReinstallGateOutcome::Authorized(current) => {
-                        Some(current)
-                    }
-                    crate::app::usb_guard::ReinstallGateOutcome::DeferredCleanup(request) => {
-                        deferred_cleanup = Some(*request);
-                        None
-                    }
-                }
-            } else {
-                Some(
-                    crate::app::usb_guard::require_signed_codex_bundle(
-                        "codex-payload-check-lock-recheck",
-                    )?
-                    .ok_or_else(|| AppError::Engine("当前进程不是受管 USB bundle".to_string()))?,
-                )
-            };
-            if let Some(current) = current {
-                if current.installation_id != initial.installation_id
-                    || current.bundle_root != initial.bundle_root
-                    || current.fingerprint != initial.fingerprint
-                    || current.license_digest != initial.license_digest
-                {
-                    return Err(AppError::StaleExpectation(
-                        "授权 U 盘或许可证在等待更新事务锁时发生变化，请重新检查。".to_string(),
-                    ));
-                }
-            }
-            Some(guard)
-        } else {
-            None
-        };
-        if deferred_cleanup.is_none() {
-            // A previous apply may have been interrupted after a rename. Recovery
-            // is serialized with revoked cleanup before it reads or mutates the
-            // staging tree. The update and cleanup paths revalidate after this lock.
-            recover_pending_transactions(&ctx.bundle_root)?;
+pub(crate) fn update_route(identity: Result<UpdateCheckIdentity, AppError>) -> Result<(UpdateCheckIdentity, bool), AppError> {
+    match identity {
+        Ok(current) => Ok((current, false)),
+        Err(normal_error) if usb_guard::guard_required() => {
+            usb_guard::require_signed_codex_reinstall_bundle("codex-payload-command-route")
+                .map(|auth| (auth.into(), true)).map_err(|reinstall_error| {
+                    log::debug!("restricted Codex reinstall route denied after normal gate: {reinstall_error}");
+                    normal_error
+                })
         }
-        initial_authorization.map(|a| a.license_digest)
-    };
-    if let Some(request) = deferred_cleanup {
-        return request.cleanup_and_reject().map(|_| None);
+        Err(error) => Err(error),
     }
+}
+
+fn ensure_check_identity(
+    initial: &UpdateCheckIdentity,
+    current: UpdateCheckIdentity,
+) -> Result<(), AppError> {
+    if *initial != current {
+        return Err(AppError::StaleExpectation("授权 U 盘或许可证在等待更新时发生变化，请重新检查。".into()));
+    }
+    Ok(())
+}
+
+// Recovery can write even when only an owner sidecar remains. Never call it
+// from ordinary discovery unless a full, matching authorization was obtained.
+fn recover_before_discovery(
+    initial: &UpdateCheckIdentity,
+    full_authorization: impl FnOnce() -> Result<UpdateCheckIdentity, AppError>,
+) -> Result<(), AppError> {
+    let staging = initial.bundle_root.join(STAGING_DIR);
+    reject_reparse_chain(&staging)?;
+    let entries = match fs::read_dir(&staging) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(AppError::Engine(format!("读取更新暂存目录失败：{error}"))),
+    };
+    for entry in entries {
+        let name = entry.map_err(|e| AppError::Engine(e.to_string()))?.file_name();
+        let name = name.to_string_lossy();
+        if parse_transaction_dir_name(&name).is_none() && parse_owner_sidecar_name(&name).is_none() {
+            continue;
+        }
+        ensure_check_identity(initial, full_authorization()?)?;
+        recover_pending_transactions(&initial.bundle_root)?;
+        return ensure_check_identity(initial, crate::app::usb_guard::update_check_identity()?);
+    }
+    Ok(())
+}
+
+pub fn check(settings: AppSettings) -> Result<Option<UpdateInfo>, AppError> {
+    check_with(settings, usb_guard::update_check_identity, resolve_preferred_source)
+}
+
+fn check_with(
+    settings: AppSettings,
+    observe: impl Fn() -> Result<UpdateCheckIdentity, AppError>,
+    resolve: impl FnOnce(&AppSettings, &str, &NetworkConfig, &str) -> Result<Option<ResolvedRelease>, AppError>,
+) -> Result<Option<UpdateInfo>, AppError> {
+    require_windows()?;
+    let (initial, reactivation_reinstall) = update_route(observe())?;
+    let ctx = UpdateContext { bundle_root: initial.bundle_root.clone(), settings };
+    let mut deferred_cleanup = None;
+    {
+        let _operation = CODEX_UPDATE_LOCK.lock().unwrap_or_else(|poison| poison.into_inner());
+        let _guard = crate::app::usb_revocation::acquire_codex_update_transaction_lock(&initial.installation_id)
+            .map_err(|error| AppError::Engine(format!("无法锁定 USB 安装事务：{error}")))?;
+        if reactivation_reinstall {
+            match usb_guard::require_signed_codex_reinstall_bundle_deferred("codex-payload-reinstall-check-lock-recheck")? {
+                usb_guard::ReinstallGateOutcome::Authorized(auth) => {
+                    ensure_check_identity(&initial, auth.into())?;
+                    recover_pending_transactions(&ctx.bundle_root)?;
+                }
+                usb_guard::ReinstallGateOutcome::DeferredCleanup(request) => deferred_cleanup = Some(request),
+            }
+        } else {
+            ensure_check_identity(&initial, observe()?)?;
+            recover_before_discovery(&initial, || {
+                usb_guard::require_signed_codex_bundle("codex-payload-check-recovery")?
+                    .map(Into::into).ok_or_else(|| AppError::Engine("当前进程不是受管 USB bundle".into()))
+            })?;
+        }
+    }
+    if let Some(request) = deferred_cleanup {
+        return (*request).cleanup_and_reject().map(|_| None);
+    }
+    let checked_license_digest = Some(initial.license_digest);
     // Discovery reads release metadata. Apply verifies the installed files before writing.
     let local_metadata = if reactivation_reinstall {
         require_capability_metadata_for_reinstall(&ctx.bundle_root)
@@ -3515,7 +3483,7 @@ fn check_inner(
     } else {
         &local.current_version
     };
-    let fresh = match resolve_preferred_source(
+    let fresh = match resolve(
         &ctx.settings,
         &local.architecture,
         &network,
@@ -4422,11 +4390,6 @@ fn commit_staged_payload(input: StagedCommit<'_>) -> Result<(), AppError> {
     } else {
         reject_reparse_chain(backup_dir.parent().unwrap_or(root))?;
     }
-    crate::app::usb_bundle::validate_backup_layout(
-        root,
-        &latest_local.payload_relative,
-        &latest_local.architecture,
-    )?;
     reject_reparse_chain(tx)?;
     let staged_size = fs::metadata(staged)
         .map_err(|error| AppError::Engine(format!("读取 staged MSIX 大小失败: {error}")))?
@@ -4450,6 +4413,10 @@ fn commit_staged_payload(input: StagedCommit<'_>) -> Result<(), AppError> {
     )?;
     let current_sums = fs::read(&sums_path)
         .map_err(|error| AppError::Engine(format!("读取当前 {SHA256SUMS_NAME} 失败: {error}")))?;
+    let mut next_rows = checksum_rows(&current_sums)?;
+    let retained_backup = crate::app::usb_bundle::listed_payload_backup(
+        next_rows.keys().map(String::as_str), &backup_relative, &latest_local.architecture,
+    )?.map(str::to_owned);
     let precommit_authorization = if reactivation_reinstall {
         Some(require_reinstall_authorization_while_locked(
             "codex-payload-reinstall-precommit",
@@ -4503,28 +4470,13 @@ fn commit_staged_payload(input: StagedCommit<'_>) -> Result<(), AppError> {
             .map_err(|error| AppError::Engine(error.to_string()))?;
         reject_reparse_chain(&tx.join("backup-dir"))?;
         reject_reparse_chain(&tx.join("backup-dir").join("payload-backup"))?;
-        if backup_dir.exists() {
-            for entry in
-                fs::read_dir(&backup_dir).map_err(|error| AppError::Engine(error.to_string()))?
-            {
-                let entry = entry.map_err(|error| AppError::Engine(error.to_string()))?;
-                reject_reparse(&entry.path())?;
-                if !entry
-                    .file_type()
-                    .map_err(|error| AppError::Engine(error.to_string()))?
-                    .is_file()
-                {
-                    return Err(AppError::Engine("backup 目录包含非文件项".to_string()));
-                }
-                fs::rename(
-                    entry.path(),
-                    tx.join("backup-dir")
-                        .join("payload-backup")
-                        .join(entry.file_name()),
-                )
+        if let Some(relative) = &retained_backup {
+            let old = root.join(relative);
+            reject_reparse_chain(&old)?;
+            let name = old.file_name().ok_or_else(|| AppError::Engine("备份文件名无效".into()))?;
+            fs::rename(&old, tx.join("backup-dir").join("payload-backup").join(name))
                 .map_err(|error| AppError::Engine(format!("暂存旧 backup 失败: {error}")))?;
-            }
-        } else {
+        } else if !backup_dir.exists() {
             fs::create_dir_all(&backup_dir).map_err(|error| AppError::Engine(error.to_string()))?;
             reject_reparse_chain(&backup_dir)?;
         }
@@ -4583,7 +4535,15 @@ fn commit_staged_payload(input: StagedCommit<'_>) -> Result<(), AppError> {
     // checksum set; otherwise the set would list files that are deleted just
     // after commit.
     clear_writer_artifacts(root)?;
-    let next_sums = build_sha256_sums(root, &overrides)?;
+    // Carry the verified release inventory forward. Only the two manifests,
+    // the payload, and a previously listed backup change in this transaction.
+    if let Some(backup) = retained_backup { next_rows.remove(&backup); }
+    for (name, digest) in [(ROOT_MANIFEST_NAME, sha256_bytes(&next_root)),
+        (USB_MANIFEST_NAME, sha256_bytes(&next_usb)), (latest_local.payload_relative.as_str(), actual_sha.to_owned())] {
+        *next_rows.get_mut(name).ok_or_else(|| AppError::Engine(format!("更新清单缺少 {name}")))? = digest;
+    }
+    let next_sums = next_rows.into_iter().map(|(path, digest)| format!("{digest}  {path}\n"))
+        .collect::<String>().into_bytes();
     verify_sha256_sums(root, &next_sums, &overrides)?;
     fs::write(tx.join("next").join(ROOT_MANIFEST_NAME), &next_root)
         .map_err(|error| AppError::Engine(error.to_string()))?;
@@ -4798,13 +4758,13 @@ mod tests {
 
         let near_match = state_dir.join("revocation.json.tmp-0321-7");
         fs::write(&near_match, b"not a recognized atomic temp").unwrap();
-        assert!(verify_sha256_sums(&root, &updated_sums, &BTreeMap::new()).is_err());
+        verify_sha256_sums(&root, &updated_sums, &BTreeMap::new()).unwrap();
         assert!(build_sha256_sums(&root, &BTreeMap::new()).is_err());
         fs::remove_file(&near_match).unwrap();
 
         let unknown = state_dir.join("operator-note.json");
         fs::write(&unknown, b"unlisted state").unwrap();
-        assert!(verify_sha256_sums(&root, &updated_sums, &BTreeMap::new()).is_err());
+        verify_sha256_sums(&root, &updated_sums, &BTreeMap::new()).unwrap();
         assert!(build_sha256_sums(&root, &BTreeMap::new()).is_err());
         let _ = fs::remove_dir_all(root);
     }
@@ -5170,6 +5130,9 @@ mod tests {
         let root = fs::canonicalize(root).unwrap();
         let license_sha = codex_usb_license::license_signature_sha256(license).unwrap();
         let fingerprint_sha = codex_usb_license::fingerprint_digest(fingerprint).unwrap();
+        let names: Vec<_> = fs::read_dir(root.join(STAGING_DIR)).unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        partition_revocation_staging_names(&names)?;
         let transactions = pending_transaction_dirs(&root)?;
         validate_transaction_owner_inventory(
             &root,
@@ -5596,6 +5559,44 @@ mod tests {
         let _ = fs::remove_dir_all(root);
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn discovery_route_reaches_the_offer_with_a_locked_msix_and_rejects_a_swapped_usb_or_pending_recovery() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = v2_fixture();
+        let local = require_capability_metadata(&root).unwrap();
+        let locked = fs::OpenOptions::new().read(true).share_mode(0).open(&local.payload_path).unwrap();
+        let identity = || UpdateCheckIdentity {
+            bundle_root: root.clone(), installation_id: "discovery-test".into(),
+            fingerprint: revocation_fixture_identity().0, license_digest: "test-license".into(),
+        };
+        let calls = std::cell::Cell::new(0);
+        let offer = check_with(AppSettings::default(), || {
+            calls.set(calls.get()+1);
+            Ok(identity())
+        }, |_, _, _, _| Ok(Some(fake_resolved_release()))).unwrap().unwrap();
+        assert_eq!(calls.get(), 2);
+        parse_codex_update_payload(&offer.payload).unwrap().require_checked_license("test-license").unwrap();
+        let observed = std::cell::Cell::new(false);
+        let error = check_with(AppSettings::default(), || {
+            let mut current = identity();
+            if observed.replace(true) { current.fingerprint.volume_serial += 1; }
+            Ok(current)
+        }, |_, _, _, _| panic!("changed media must stop discovery")).unwrap_err();
+        assert!(matches!(error, AppError::StaleExpectation(_)));
+        let staging = root.join(STAGING_DIR);
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("notes.txt"), b"work").unwrap();
+        recover_before_discovery(&identity(), || panic!("personal files must not trigger recovery")).unwrap();
+        let owner = staging.join(owner_sidecar_name(&uuid::Uuid::new_v4().to_string()));
+        fs::write(&owner, b"pending").unwrap();
+        assert!(check_with(AppSettings::default(), || Ok(identity()),
+            |_, _, _, _| panic!("cannot recover without full authorization")).is_err());
+        assert_eq!(fs::read(owner).unwrap(), b"pending");
+        drop(locked);
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn discovery_defers_file_reads_and_apply_rejects_a_corrupt_payload_or_changed_license() {
         let root = v2_fixture();
@@ -5677,7 +5678,7 @@ mod tests {
     }
 
     #[test]
-    fn checksum_verification_covers_backup_and_rejects_unlisted_files() {
+    fn checksum_verification_covers_listed_backup_and_ignores_user_files() {
         let root = v2_fixture();
         fs::create_dir_all(root.join("payload/_backup")).unwrap();
         fs::write(
@@ -5688,6 +5689,8 @@ mod tests {
         let sums = build_sha256_sums(&root, &BTreeMap::new()).unwrap();
         verify_sha256_sums(&root, &sums, &BTreeMap::new()).unwrap();
         fs::write(root.join("unlisted.bin"), b"unlisted").unwrap();
+        verify_sha256_sums(&root, &sums, &BTreeMap::new()).unwrap();
+        fs::write(root.join("payload/_backup/OpenAI.Codex_x64_1.0.0.0.msix"), b"altered").unwrap();
         assert!(verify_sha256_sums(&root, &sums, &BTreeMap::new()).is_err());
         let _ = fs::remove_dir_all(root);
     }
@@ -5844,7 +5847,7 @@ mod tests {
         overrides.insert(USB_MANIFEST_NAME.to_string(), next_usb.clone());
         let next_sums = build_sha256_sums(&root, &overrides).unwrap();
 
-        let tx = root.join(STAGING_DIR).join("codex-update-committed");
+        let tx = root.join(STAGING_DIR).join(format!("{TRANSACTION_PREFIX}{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(tx.join("next")).unwrap();
         fs::write(tx.join("next").join(ROOT_MANIFEST_NAME), &next_root).unwrap();
         fs::write(tx.join("next").join(USB_MANIFEST_NAME), &next_usb).unwrap();
@@ -5868,7 +5871,7 @@ mod tests {
     fn committed_recovery_rolls_back_when_next_state_does_not_match() {
         let root = v2_fixture();
         let old_manifest = fs::read(root.join(ROOT_MANIFEST_NAME)).unwrap();
-        let tx = root.join(STAGING_DIR).join("codex-update-inconsistent");
+        let tx = root.join(STAGING_DIR).join(format!("{TRANSACTION_PREFIX}{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(tx.join("old")).unwrap();
         fs::create_dir_all(tx.join("next")).unwrap();
         snapshot_metadata(&root, &tx).unwrap();
@@ -6003,7 +6006,7 @@ mod tests {
 
     fn prepare_transaction(root: &Path) -> (LocalBundle, PathBuf) {
         let local = require_capability(root).unwrap();
-        let tx = root.join(STAGING_DIR).join("codex-update-transport");
+        let tx = root.join(STAGING_DIR).join(format!("{TRANSACTION_PREFIX}{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(tx.join("old")).unwrap();
         fs::create_dir_all(tx.join("next")).unwrap();
         snapshot_metadata(root, &tx).unwrap();
@@ -7240,7 +7243,21 @@ mod tests {
         fs::write(backup_dir.join("OpenAI.Codex_x64_previous.msix"), b"older backup").unwrap();
         let sums = build_sha256_sums(&root, &BTreeMap::new()).unwrap();
         fs::write(root.join(SHA256SUMS_NAME), sums).unwrap();
+        let personal_files = [
+            "项目.lnk",
+            "resources/work/notes.txt",
+            ".staging/codex-update-notes/draft",
+            "CodexUsbState/私人笔记.json",
+            "payload/_backup/工作/合同.pdf",
+            "payload/_backup/OpenAI.Codex_x64_6.0.0.0.msix",
+        ];
+        for relative in personal_files {
+            let path = root.join(relative);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, relative.as_bytes()).unwrap();
+        }
         for version in ["2.0.0", "3.0.0"] {
+            recover_pending_transactions(&root).unwrap();
             let (local, tx) = prepare_transaction(&root);
             let staged = tx.join("codex-new.Msix");
             let payload = format!("new committed payload {version}");
@@ -7262,12 +7279,17 @@ mod tests {
                 progress: &|_, _| {}, reactivation_reinstall: false, deferred_cleanup: &mut cleanup,
             }).unwrap();
             assert!(!tx.exists());
-            assert_eq!(fs::read_dir(&backup_dir).unwrap().count(), 0);
+            assert!(!backup_dir.join("OpenAI.Codex_x64_previous.msix").exists());
             let current = require_capability(&root).unwrap();
             assert_eq!(current.current_version, version);
             assert_eq!(fs::read(current.payload_path).unwrap(), payload.as_bytes());
             let sums = fs::read(root.join(SHA256SUMS_NAME)).unwrap();
             verify_sha256_sums(&root, &sums, &BTreeMap::new()).unwrap();
+            let listed = checksum_rows(&sums).unwrap();
+            for relative in personal_files {
+                assert_eq!(fs::read(root.join(relative)).unwrap(), relative.as_bytes());
+                assert!(!listed.contains_key(relative));
+            }
         }
         fs::remove_dir_all(root).unwrap();
     }
