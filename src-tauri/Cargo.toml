@@ -93,4 +93,4 @@ http-body-util = "0.1"
 # Keep these pinned to Tauri/Wry's WebView2 ABI: the platform handle returned
 # by `WebviewWindow::with_webview` exposes these exact COM interfaces.
 webview2-com = "=0.38.2"
-windows-core = "0.61.2"
+windows-core = "0.62.2"
