@@ -40,7 +40,7 @@ pub enum ProxyMode {
 }
 
 /// Preferred source for the Codex desktop payload channel. `Auto` tries the
-/// built-in compatibility relay (or a user-configured relay), and then GitHub.
+/// domestic mirror, the configured relay, and then GitHub.
 /// The actual source used by a check is embedded in the signed update identity,
 /// so apply never silently switches source after confirmation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -137,9 +137,7 @@ fn default_codex_payload_source_kind_string() -> String {
     CodexPayloadSourceKind::Auto.as_str().to_string()
 }
 
-/// Legacy mirror-protocol base retained so older settings can be read and
-/// migrated. Automatic Codex USB updates do not query this protocol; they use
-/// the Wangnov-compatible Relay/GitHub chain below.
+/// Public domestic mirror, also used as the first download source in Auto.
 pub const DEFAULT_CODEX_PAYLOAD_BASE_URL: &str = "https://codexapp.agentsmirror.com/";
 /// Built-in Wangnov-compatible Relay used by the automatic payload source.
 /// Keep this separate from the legacy mirror URL: the two endpoints expose
@@ -449,12 +447,6 @@ impl AppSettings {
                 self.codex_payload_source_kind = CodexPayloadSourceKind::Auto;
             }
         }
-        // The mirror protocol remains parseable and resolvable for explicit
-        // legacy compatibility, but it is no longer an automatic Codex USB
-        // payload candidate. Migrate persisted mirror selections to Auto.
-        if self.codex_payload_source_kind == CodexPayloadSourceKind::Mirror {
-            self.codex_payload_source_kind = CodexPayloadSourceKind::Auto;
-        }
         // Empty custom modes are not a real runtime choice (update paths fall
         // back silently). Coerce so UI selection, disk, and runtime agree.
         if self.source == UpdateSource::Custom && self.custom_url.is_empty() {
@@ -604,7 +596,7 @@ mod tests {
         settings.normalize();
         assert_eq!(
             settings.codex_payload_source_kind,
-            CodexPayloadSourceKind::Auto
+            CodexPayloadSourceKind::Mirror
         );
         assert_eq!(
             settings.codex_payload_base_url,

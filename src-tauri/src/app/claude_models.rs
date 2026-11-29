@@ -7,6 +7,10 @@ use std::{fs, path::Path, sync::Mutex, time::{Duration, Instant}};
 static DIRECTORY: Mutex<Option<(String, Vec<Value>)>> = Mutex::new(None);
 pub(in crate::app) const PROFILE: &str = "00000000-0000-4000-8000-000000157210";
 
+fn profile_library(local: &Path) -> std::path::PathBuf {
+    local.join("CodexAppManager/claude-desktop/user-data/Local/Claude-3p/configLibrary")
+}
+
 pub(super) fn during_selection<T>(run: impl FnOnce() -> Result<T, AppError>) -> Result<T, AppError> {
     // manage() holds this same lock while it selects a wire ID and commits it.
     let _models = DIRECTORY.lock().unwrap_or_else(|e| e.into_inner());
@@ -50,7 +54,7 @@ fn extra_ids(profile: &Value) -> Result<Vec<String>, AppError> {
 }
 
 pub(super) fn picker_migration(local: &Path, identity: &str) -> Result<Value, AppError> {
-    let profile = read(&local.join("Claude-3p/configLibrary").join(format!("{PROFILE}.json")))?;
+    let profile = read(&profile_library(local).join(format!("{PROFILE}.json")))?;
     let mut entries = serde_json::Map::new();
     for id in extra_ids(&profile)? {
         if model_relay::target_for_wire(&id).is_none() {
@@ -62,7 +66,7 @@ pub(super) fn picker_migration(local: &Path, identity: &str) -> Result<Value, Ap
 }
 pub(super) fn local_catalog(query: Option<&str>) -> Option<Value> {
     let local = crate::app::usb_guard::local_data_paths().ok()?.local_app_data;
-    let profile = read(&local.join("Claude-3p/configLibrary").join(format!("{PROFILE}.json"))).ok()?;
+    let profile = read(&profile_library(&local).join(format!("{PROFILE}.json"))).ok()?;
     let entries = profile["inferenceModels"].as_array()?;
     let mut offset = 0;
     let mut count = entries.len();
@@ -388,7 +392,7 @@ pub fn manage(operation: &str, model: Option<&str>, expected: Option<&str>, mut 
     if expected.is_some_and(|s| s != identity) { return Err(error("U 盘账号已切换，请重新打开模型页。")); }
     let local = usb_guard::local_data_paths()?.local_app_data;
     let base = local.join("CodexAppManager/claude-desktop");
-    let lib = local.join("Claude-3p/configLibrary");
+    let lib = profile_library(&local);
     let profile_path = lib.join(format!("{PROFILE}.json"));
     let mut cache = DIRECTORY.lock().unwrap_or_else(|e| e.into_inner());
     let profile = read(&profile_path)?;

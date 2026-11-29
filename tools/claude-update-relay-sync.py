@@ -213,8 +213,11 @@ def squirrel_offer(export, release):
     # official picker, a traced Gemini message and reopen pass for these bytes.
     evidence = export/"squirrel-gemini-verified.json"
     offer = {k:release[k] for k in ("desktop", "code", "exe", "archive")}
-    if evidence.is_file() and relay.read_json(evidence) == offer:
+    receipt = relay.read_json(evidence) if evidence.is_file() else {}
+    if isinstance(receipt, dict) and all(receipt.get(k) == v for k, v in offer.items()):
         offer["geminiPickerVerified"] = True
+    if release.get("desktopFile"):
+        offer["desktopFile"] = release["desktopFile"]
     return offer
 
 def publish_squirrel(export, pair):
@@ -261,7 +264,7 @@ def publish_squirrel(export, pair):
             relay.write_json_atomic(stage/"release.json",desc)
             stage.chmod(0o755)
             os.rename(stage,dest)
-        offer = squirrel_offer(export,desc)
+        offer = squirrel_offer(export,dict(desc, desktopFile=url.rsplit("/", 1)[-1]))
         relay.write_json_atomic(published,offer)
         for old in channel.iterdir():
             if old.name in (desktop,previous.get("desktop")) or old.is_symlink() or not re.fullmatch(r"\d+\.\d+\.\d+\.0",old.name):

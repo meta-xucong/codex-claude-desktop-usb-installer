@@ -34,6 +34,7 @@ done
 echo backup=$backup
 getent passwd codexrelay >/dev/null 2>&1 || useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin codexrelay
 install -d -o codexrelay -g codexrelay -m 0755 $root $root/export $root/export/releases $root/work $root/state
+install -d -o codexrelay -g codexrelay -m 0755 "$root/compatible" "$root/compatible/windows-v2"
 install -d -o root -g root -m 0755 /etc/codex-update-relay /usr/local/libexec
 tmp=$(mktemp); printf '%s' '__SYNC__' | base64 -d > $tmp; install -o root -g root -m 0755 $tmp /usr/local/libexec/codex-update-relay-sync.py; rm -f $tmp
 tmp=$(mktemp); printf '%s' '__CONFIG__' | base64 -d > $tmp; install -o root -g root -m 0644 $tmp /etc/codex-update-relay/config.json; rm -f $tmp
@@ -66,13 +67,14 @@ systemctl show codex-update-relay-sync.timer -p NextElapseUSecRealtime -p Persis
 if [ '__VERIFY__' = 1 ]; then
 /usr/bin/python3 - <<'PY'
 import json, urllib.request
-base='https://update.404token.xyz/__codex_update__/'
+base='https://update.404token.xyz/__codex_update__/compatible/windows-v2/'
 def fetch(url):
     with urllib.request.urlopen(urllib.request.Request(url,headers={'Cache-Control':'no-cache'}),timeout=60) as r:
         return json.loads(r.read().decode()),r.status
-up,_=fetch('https://api.github.com/repos/Wangnov/codex-app-mirror/releases/latest')
+approved,_=fetch('https://raw.githubusercontent.com/meta-xucong/codex-claude-desktop-usb-installer/main/update-channels/codex/windows-v2/x64/latest.json')
+up,_=fetch('https://api.github.com/repos/Wangnov/codex-app-mirror/releases/'+str(approved['releaseId']))
 pub,status=fetch(base+'latest.json')
-if status != 200 or int(pub['releaseId']) != int(up['id']) or pub.get('tag') != up.get('tag_name'): raise SystemExit('public latest mismatch')
+if status != 200 or pub != approved or int(pub['releaseId']) != int(up['id']) or pub.get('tag') != up.get('tag_name'): raise SystemExit('accepted release mismatch')
 assets={a['name']:a for a in up['assets']}
 for key,item in pub['assets'].items():
     a=assets.get(item['path'])

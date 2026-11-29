@@ -1240,7 +1240,7 @@ mod imp {
         spawn_worker(exe, arguments, environment_overrides, None)
     }
 
-    pub(super) fn spawn_worker(
+    pub(crate) fn spawn_worker(
         exe: &Path, arguments: &[OsString], environment_overrides: &[(OsString, OsString)],
         job: Option<std::os::windows::io::BorrowedHandle<'_>>,
     ) -> std::io::Result<Option<DesktopUserChild>> {
@@ -3752,7 +3752,7 @@ pub use imp::{
 pub(crate) use imp::{
     close_codex_processes_for_root, close_failed_launch_child,
     codex_processes_running_for_root, filetime_to_unix_ms, query_process_times,
-    recover_verified_direct_children, spawn_as_desktop_user, start_managed_codex_exit_log,
+    recover_verified_direct_children, spawn_worker, start_managed_codex_exit_log,
     wait_for_process_exit, wait_for_usable_window_for_root_with_process, DesktopUserChild,
     ProcessTimes,
 };

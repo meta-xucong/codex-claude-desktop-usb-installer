@@ -45,7 +45,7 @@ if ($ReplaceExisting) {
         if ($recovery -eq 'recovered-model-sync') {
             # Initialization chose its defaults from the damaged file. Keep the recovered settings.
             $EnableFullAccess = $false
-        } else {
+        } elseif ($EnableFullAccess) {
             $withoutManaged = [regex]::Replace($withoutManaged, $usbAccessPattern, '')
         }
     } finally {

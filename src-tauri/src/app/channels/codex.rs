@@ -25,6 +25,8 @@ use codex_win_engine::{
 use crate::app::settings_store::{
     AppSettings, CodexPayloadSourceKind, LEGACY_CODEX_PAYLOAD_BASE_URL,
 };
+#[cfg(test)]
+use crate::app::settings_store::DEFAULT_CODEX_PAYLOAD_BASE_URL;
 use crate::app::update_channel::{
     compare_versions, is_numeric_version, read_usb_codex_desktop_version, ChannelKind,
     UpdateContext, UpdateInfo,
@@ -47,13 +49,21 @@ const TRANSACTION_VERSION: u32 = 1;
 const MAX_TRANSACTION_STATE_BYTES: u64 = 64 * 1024;
 const SOURCE_METADATA_ATTEMPTS: usize = 2;
 const SOURCE_METADATA_RETRY_DELAY_MS: u64 = 450;
-// Auto only probes the Wangnov-compatible Codex payload chain.  Keep the
-// public mirror branch below for explicit legacy configurations, but never
-// treat its protocol as an automatic USB update candidate.
-const AUTO_SOURCE_ORDER: [CodexPayloadSourceKind; 2] = [
+const COMPATIBILITY_LINE: &str = "windows-v2";
+const APPROVAL_GITHUB_BASE: &str = "https://raw.githubusercontent.com/meta-xucong/codex-claude-desktop-usb-installer/main/update-channels/codex/";
+// Each candidate must match the same approved release before it can be offered.
+const AUTO_SOURCE_ORDER: [CodexPayloadSourceKind; 3] = [
+    CodexPayloadSourceKind::Mirror,
     CodexPayloadSourceKind::Relay,
     CodexPayloadSourceKind::Github,
 ];
+// Set at build time to a distribution endpoint authorized for this product.
+const DOMESTIC_MIRROR: Option<&str> = option_env!("CODEX_USB_DOMESTIC_MIRROR_URL");
+
+const OFFICIAL_MEDIA_BASE: &str = "https://persistent.oaistatic.com/codex-app-prod/";
+fn payload_mirror_base() -> &'static str {
+    DOMESTIC_MIRROR.filter(|url| !url.trim().is_empty()).unwrap_or(OFFICIAL_MEDIA_BASE)
+}
 static CODEX_UPDATE_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Deserialize)]
@@ -76,6 +86,8 @@ struct GhAsset {
 
 #[derive(Debug, Clone, Deserialize)]
 struct RelayLatest {
+    #[serde(rename = "compatibilityLine", default)]
+    compatibility_line: String,
     protocol: u32,
     architecture: String,
     assets: RelayAssets,
@@ -547,13 +559,22 @@ fn required_manifest_arch_value(
         .ok_or_else(|| AppError::Engine(format!("release-manifest.json 缺少 {architecture} {key}")))
 }
 
+#[cfg(test)]
 fn resolve_latest(
     api_fetch: &dyn Fn(&str) -> Result<String, AppError>,
     asset_fetch: &dyn Fn(&str) -> Result<String, AppError>,
     repo: &str,
     architecture: &str,
 ) -> Result<ResolvedRelease, AppError> {
-    let release: GhRelease = fetch_json(api_fetch, &repo_api_url(repo))?;
+    resolve_github_release(api_fetch, asset_fetch, repo, architecture, &repo_api_url(repo))
+}
+
+fn resolve_github_release(
+    api_fetch: &dyn Fn(&str) -> Result<String, AppError>,
+    asset_fetch: &dyn Fn(&str) -> Result<String, AppError>,
+    repo: &str, architecture: &str, release_url: &str,
+) -> Result<ResolvedRelease, AppError> {
+    let release: GhRelease = fetch_json(api_fetch, release_url)?;
     let (msix, checksums, manifest) = select_assets(&release, architecture)?;
     for (asset, label) in [
         (&msix, "MSIX"),
@@ -826,6 +847,7 @@ fn validate_relay_descriptor(descriptor: &RelayLatest) -> Result<(), AppError> {
     }
 }
 
+#[cfg(test)]
 fn resolve_relay_latest(
     asset_fetch: &dyn Fn(&str) -> Result<String, AppError>,
     base_url: &str,
@@ -836,6 +858,14 @@ fn resolve_relay_latest(
     let latest_text = asset_fetch(&latest_url)?;
     let descriptor: RelayLatest = serde_json::from_str(&latest_text)
         .map_err(|error| AppError::Engine(format!("解析 Codex relay latest.json 失败：{error}")))?;
+    resolve_relay_descriptor(asset_fetch, &base_url, architecture, &descriptor)
+}
+
+fn resolve_relay_descriptor(
+    asset_fetch: &dyn Fn(&str) -> Result<String, AppError>,
+    base_url: &str, architecture: &str, descriptor: &RelayLatest,
+) -> Result<ResolvedRelease, AppError> {
+    let base_url = validate_relay_base_url(base_url)?;
     validate_relay_descriptor(&descriptor)?;
     if !descriptor.architecture.eq_ignore_ascii_case(architecture) {
         return Err(AppError::Engine(format!(
@@ -899,7 +929,7 @@ fn resolve_relay_latest(
         source_locator: base_url.clone(),
         repo,
         release_id: descriptor.release_id,
-        release_tag: descriptor.tag,
+        release_tag: descriptor.tag.clone(),
         msix_asset_id: None,
         msix_asset_name: msix_path.clone(),
         sha256_asset_id: None,
@@ -932,31 +962,81 @@ fn resolve_relay_latest(
     })
 }
 
+fn read_approval(architecture: &str, network: &NetworkConfig) -> Result<RelayLatest, AppError> {
+    let local = format!("{LEGACY_CODEX_PAYLOAD_BASE_URL}compatible/{COMPATIBILITY_LINE}/latest.json");
+    let public = format!("{APPROVAL_GITHUB_BASE}{COMPATIBILITY_LINE}/{architecture}/latest.json");
+    let read = |url: &str| -> Result<RelayLatest, AppError> {
+        let body = fetch_text_with_network_no_redirect(url, network)
+            .map_err(|e| AppError::Engine(e.to_string()))?;
+        let approval: RelayLatest = serde_json::from_str(&body)
+            .map_err(|e| AppError::Engine(format!("无法读取已验收的 Codex 更新清单：{e}")))?;
+        if approval.compatibility_line != COMPATIBILITY_LINE || approval.protocol != 2 ||
+            approval.architecture != architecture || approval.repository != DEFAULT_CODEX_PAYLOAD_REPO {
+            return Err(AppError::Engine("Codex 更新清单与当前管理器或架构不匹配".into()));
+        }
+        validate_relay_descriptor(&approval)?;
+        Ok(approval)
+    };
+    read(&local).or_else(|first| read(&public).map_err(|second| AppError::Engine(format!(
+        "无法确认已验收的 Codex 版本。备用源：{first}；GitHub：{second}"))))
+}
+
+fn require_approved_asset(mut release: ResolvedRelease, approval: &RelayLatest) -> Result<ResolvedRelease, AppError> {
+    let id = &release.identity;
+    let asset = &approval.assets.windows_msix;
+    let digest = relay_asset_hash(asset, "MSIX")?;
+    let mirror_version_matches = id.source_kind != CodexPayloadSourceKind::Mirror ||
+        approval.tag.strip_prefix("codex-app-") == Some(release.app_version.as_str());
+    let same_bytes = id.architecture == approval.architecture && id.msix_size == asset.size &&
+        id.msix_sha256.as_deref().is_some_and(|v| v.eq_ignore_ascii_case(&digest)) &&
+        id.msix_asset_name.eq_ignore_ascii_case(&asset.path);
+    let github = id.source_kind == CodexPayloadSourceKind::Github;
+    if !same_bytes || !mirror_version_matches || (github && (id.repo != approval.repository || id.release_id != approval.release_id ||
+        id.release_tag != approval.tag || id.msix_asset_id != asset.id ||
+        id.manifest_asset_id != approval.assets.release_manifest.id ||
+        id.sha256_asset_id != approval.assets.checksums.id || release.checksums.size != approval.assets.checksums.size ||
+        id.manifest_sha256.as_deref() != Some(&approval.assets.release_manifest.sha256))) {
+        return Err(AppError::Engine("该更新源提供的文件与本管理器已验收的 Codex 不一致".into()));
+    }
+    if github {
+        // Use the existing download checks with the release-tested digests.
+        let sum = relay_asset_hash(&approval.assets.checksums, "SHA256SUMS")?;
+        release.checksums.expected_sha256 = Some(sum.clone());
+        release.identity.checksums_sha256 = Some(sum);
+        release.msix.expected_sha256 = Some(digest);
+    }
+    Ok(release)
+}
+
 fn resolve_source(
     settings: &AppSettings,
     architecture: &str,
     network: &NetworkConfig,
     source_kind: CodexPayloadSourceKind,
 ) -> Result<ResolvedRelease, AppError> {
-    match source_kind {
+    let approval = read_approval(architecture, network)?;
+    resolve_approved_source(settings, architecture, network, source_kind, &approval)
+}
+
+fn resolve_approved_source(
+    settings: &AppSettings, architecture: &str, network: &NetworkConfig,
+    source_kind: CodexPayloadSourceKind, approval: &RelayLatest,
+) -> Result<ResolvedRelease, AppError> {
+    let release = match source_kind {
+        CodexPayloadSourceKind::Mirror if payload_mirror_base() == OFFICIAL_MEDIA_BASE => {
+            let text = |url: &str| fetch_text_with_network_no_redirect(url, network).map_err(|e| AppError::Engine(e.to_string()));
+            let headers = |url: &str| codex_win_engine::sys::fetch_package_range_headers(url, network).map_err(|e| AppError::Engine(e.to_string()));
+            resolve_official_media(&text, &headers, architecture, approval)
+        }
         CodexPayloadSourceKind::Mirror => {
             let mirror_fetch = |url: &str| {
                 require_https_url(url, "Codex 镜像地址")?;
-                let result = if is_builtin_codex_mirror_base(&settings.codex_payload_base_url) {
-                    // The public mirror may hand off metadata to its domestic
-                    // object-storage backend. The base is fixed and the
-                    // downloaded package is still bound by Authenticode and
-                    // the mirror checksum, so following this trusted mirror
-                    // handoff is intentional.
-                    fetch_text_with_network(url, network)
-                } else {
-                    fetch_text_with_network_no_redirect(url, network)
-                };
-                result.map_err(|error| AppError::Engine(error.to_string()))
+                // The built-in mirror may hand off to its object storage.
+                fetch_text_with_network(url, network).map_err(|error| AppError::Engine(error.to_string()))
             };
             resolve_mirror_latest(
                 &mirror_fetch,
-                &settings.codex_payload_base_url,
+                payload_mirror_base(),
                 architecture,
             )
         }
@@ -971,7 +1051,12 @@ fn resolve_source(
                     .map_err(|error| AppError::Engine(error.to_string()))
             };
             let relay_base = relay_base_url_for(settings);
-            resolve_relay_latest(&relay_fetch, &relay_base, architecture)
+            let media_base = if relay_base.trim_end_matches('/') == LEGACY_CODEX_PAYLOAD_BASE_URL.trim_end_matches('/') {
+                format!("{LEGACY_CODEX_PAYLOAD_BASE_URL}compatible/{COMPATIBILITY_LINE}/")
+            } else { relay_base.clone() };
+            let mut release = resolve_relay_descriptor(&relay_fetch, &media_base, architecture, approval)?;
+            release.identity.source_locator = validate_relay_base_url(&relay_base)?;
+            Ok(release)
         }
         CodexPayloadSourceKind::Github => {
             let api_fetch = |url: &str| {
@@ -984,17 +1069,49 @@ fn resolve_source(
                     .map_err(|error| AppError::Engine(error.to_string()))
             };
             let repo = resolved_repo(settings)?;
-            resolve_latest(&api_fetch, &asset_fetch, &repo, architecture)
+            if repo != approval.repository {
+                return Err(AppError::Engine("所选 GitHub 仓库没有本管理器的已验收版本".into()));
+            }
+            let url = format!("https://api.github.com/repos/{repo}/releases/{}", approval.release_id);
+            resolve_github_release(&api_fetch, &asset_fetch, &repo, architecture, &url)
         }
         CodexPayloadSourceKind::Auto => {
             Err(AppError::Internal("resolve_source 不接受 auto".to_string()))
         }
+    }?;
+    require_approved_asset(release, approval)
+}
+
+fn resolve_official_media(
+    fetch: &dyn Fn(&str) -> Result<String, AppError>,
+    headers: &dyn Fn(&str) -> Result<String, AppError>,
+    architecture: &str, approval: &RelayLatest,
+) -> Result<ResolvedRelease, AppError> {
+    let base = format!("{LEGACY_CODEX_PAYLOAD_BASE_URL}approved/{COMPATIBILITY_LINE}/{architecture}/{}/", approval.release_id);
+    let mut release = resolve_relay_descriptor(fetch, &base, architecture, approval)?;
+    let url = format!("{OFFICIAL_MEDIA_BASE}ChatGPT-{architecture}.msix");
+    let response = headers(&url)?;
+    let block = response.trim_end().rsplit("\r\n\r\n").next().unwrap_or("");
+    let mut lines = block.lines();
+    let status = lines.next().and_then(|s| s.split_ascii_whitespace().nth(1));
+    let fields: BTreeMap<_, _> = lines.filter_map(|line| line.split_once(':'))
+        .map(|(key, value)| (key.to_ascii_lowercase(), value.trim())).collect();
+    let range = format!("bytes 0-0/{}", release.msix.size);
+    if status != Some("206") || fields.get("content-range") != Some(&range.as_str())
+        || fields.get("x-ms-meta-package_identity") != Some(&"OpenAI.Codex")
+        || fields.get("x-ms-meta-package_version") != Some(&release.identity.msix_version.as_str())
+        || fields.get("x-ms-meta-architecture") != Some(&architecture) {
+        return Err(AppError::Engine("原厂直连文件与已验收的 Codex 包不一致".into()));
     }
+    release.msix.url = url;
+    release.identity.source_kind = CodexPayloadSourceKind::Mirror;
+    release.identity.source_locator = OFFICIAL_MEDIA_BASE.into();
+    Ok(release)
 }
 
 fn source_locator_for(settings: &AppSettings, source_kind: CodexPayloadSourceKind) -> String {
     match source_kind {
-        CodexPayloadSourceKind::Mirror => settings.codex_payload_base_url.clone(),
+        CodexPayloadSourceKind::Mirror => payload_mirror_base().to_string(),
         CodexPayloadSourceKind::Relay => relay_base_url_for(settings),
         CodexPayloadSourceKind::Github => resolved_repo(settings)
             .map(|repo| repo_api_url(&repo))
@@ -1175,13 +1292,14 @@ fn resolve_preferred_source(
     network: &NetworkConfig,
     current_version: &str,
 ) -> Result<Option<ResolvedRelease>, AppError> {
+    let approval = read_approval(architecture, network)?;
     resolve_preferred_source_with(
         settings,
         architecture,
         network,
         current_version,
         |settings, architecture, network, source_kind| {
-            resolve_source(settings, architecture, network, source_kind)
+            resolve_approved_source(settings, architecture, network, source_kind, &approval)
         },
     )
 }
@@ -1203,69 +1321,23 @@ where
 {
     match settings.codex_payload_source_kind {
         CodexPayloadSourceKind::Auto => {
-            let mut source_errors = false;
-            let mut valid_source = false;
             let mut diagnostics = Vec::new();
             for source_kind in AUTO_SOURCE_ORDER {
-                match resolve_source_with_retry(
-                    settings,
-                    architecture,
-                    network,
-                    source_kind,
-                    &mut resolve,
-                ) {
+                match resolve_source_with_retry(settings, architecture, network, source_kind, &mut resolve) {
                     Ok(release) => {
-                        // Keep reachable-source evidence for the error summary.
-                        // An old release cannot establish that an unavailable
-                        // later source has no newer release.
-                        valid_source = true;
-                        if let Some(reason) =
-                            source_version_reason(current_version, &release.app_version)
-                        {
-                            log::warn!(
-                                "codex payload source skipped source={} reason={}",
-                                source_kind.as_str(),
-                                reason
-                            );
-                            diagnostics.push(format!(
-                                "source={} reason={}",
-                                source_kind.as_str(),
-                                reason
-                            ));
-                            continue;
+                        // Every transport has already been matched to the same acceptance record.
+                        if source_version_reason(current_version, &release.app_version).is_some() {
+                            return Ok(None);
                         }
-                        log::info!(
-                            "codex payload source selected source={} reason=newer",
-                            source_kind.as_str()
-                        );
+                        log::info!("codex payload source selected source={} reason=newer", source_kind.as_str());
                         return Ok(Some(release));
                     }
-                    Err(error) => {
-                        source_errors = true;
-                        let detail = source_error_detail(source_kind, &error);
-                        log::warn!("codex payload source skipped {detail}");
-                        diagnostics.push(detail);
-                    }
+                    Err(error) => diagnostics.push(format!(
+                        "source={} reason={}", source_kind.as_str(), source_error_detail(source_kind, &error)
+                    )),
                 }
             }
-            log::info!(
-                "codex payload auto source exhausted result={} diagnostics={}",
-                if source_errors { "error" } else { "no-update" },
-                diagnostics.join(";")
-            );
-            if source_errors && valid_source {
-                Err(AppError::Engine(format!(
-                    "Codex 更新检查未完成：部分更新源不可用，暂不能确认是否为最新版；{}",
-                    diagnostics.join("；")
-                )))
-            } else if source_errors {
-                Err(AppError::Engine(format!(
-                    "Codex 更新源均不可用；{}",
-                    diagnostics.join("；")
-                )))
-            } else {
-                Ok(None)
-            }
+            Err(AppError::Engine(format!("Codex 更新源均不可用；{}", diagnostics.join("；"))))
         }
         source_kind => {
             let release = resolve_source_with_retry(
@@ -1297,7 +1369,7 @@ fn source_matches_settings(
     identity: &CodexPayloadIdentity,
 ) -> Result<bool, AppError> {
     let allowed = match settings.codex_payload_source_kind {
-        CodexPayloadSourceKind::Auto => true,
+        CodexPayloadSourceKind::Auto => AUTO_SOURCE_ORDER.contains(&identity.source_kind),
         configured => configured == identity.source_kind,
     };
     if !allowed {
@@ -1305,7 +1377,7 @@ fn source_matches_settings(
     }
     let locator = match identity.source_kind {
         CodexPayloadSourceKind::Mirror => {
-            validate_relay_base_url(&settings.codex_payload_base_url)?
+            validate_relay_base_url(payload_mirror_base())?
         }
         CodexPayloadSourceKind::Relay => validate_relay_base_url(&relay_base_url_for(settings))?,
         CodexPayloadSourceKind::Github => repo_api_url(&resolved_repo(settings)?),
@@ -4017,7 +4089,7 @@ fn apply_transaction(
 ) -> Result<(), AppError> {
     let allow_redirects = fresh.identity.source_kind == CodexPayloadSourceKind::Github
         || (fresh.identity.source_kind == CodexPayloadSourceKind::Mirror
-            && is_builtin_codex_mirror_base(&fresh.identity.source_locator));
+            && fresh.identity.source_locator == validate_relay_base_url(payload_mirror_base())?);
     let transport = production_apply_transport(network, allow_redirects);
     apply_transaction_with_transport_mode_and_deferred(
         root,
@@ -4662,7 +4734,6 @@ fn sanitize_version(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::settings_store::DEFAULT_CODEX_PAYLOAD_BASE_URL;
     use base64::Engine as _;
 
     fn v2_fixture() -> PathBuf {
@@ -5444,6 +5515,7 @@ mod tests {
             relay_base_url_for(&custom),
             "https://relay.example.test/codex/"
         );
+        assert_eq!(source_locator_for(&custom, CodexPayloadSourceKind::Mirror), payload_mirror_base());
     }
 
     #[test]
@@ -5937,7 +6009,7 @@ mod tests {
         let mut release = fake_resolved_release();
         release.identity.source_kind = source_kind;
         release.identity.source_locator = match source_kind {
-            CodexPayloadSourceKind::Mirror => DEFAULT_CODEX_PAYLOAD_BASE_URL.to_string(),
+            CodexPayloadSourceKind::Mirror => payload_mirror_base().to_string(),
             CodexPayloadSourceKind::Relay => LEGACY_CODEX_PAYLOAD_BASE_URL.to_string(),
             CodexPayloadSourceKind::Github => repo_api_url(DEFAULT_CODEX_PAYLOAD_REPO),
             CodexPayloadSourceKind::Auto => "auto".to_string(),
@@ -6388,6 +6460,23 @@ mod tests {
         assert_eq!(resolved.identity.release_tag, "codex-app-2.0.0");
         assert_eq!(resolved.identity.app_version, "2.0.0");
         assert_eq!(resolved.msix.size, 56);
+        let approval: RelayLatest = serde_json::from_str(&descriptor).unwrap();
+        require_approved_asset(resolved.clone(), &approval).unwrap();
+        let mut github = resolved.clone();
+        github.identity.source_kind = CodexPayloadSourceKind::Github;
+        github.identity.msix_asset_id = approval.assets.windows_msix.id;
+        github.identity.sha256_asset_id = approval.assets.checksums.id;
+        github.identity.manifest_asset_id = approval.assets.release_manifest.id;
+        let pinned = require_approved_asset(github.clone(), &approval).unwrap();
+        assert_eq!(pinned.msix.expected_sha256, resolved.msix.expected_sha256);
+        github.identity.release_id += 1;
+        assert!(require_approved_asset(github, &approval).is_err());
+        for source in [CodexPayloadSourceKind::Mirror, CodexPayloadSourceKind::Relay] {
+            let mut other = resolved.clone();
+            other.identity.source_kind = source;
+            other.identity.msix_sha256 = Some("f".repeat(64));
+            assert!(require_approved_asset(other, &approval).is_err());
+        }
     }
 
     #[test]
@@ -6448,6 +6537,12 @@ mod tests {
     }
 
     #[test]
+    fn auto_prefers_the_direct_download_then_relay_then_github() {
+        use CodexPayloadSourceKind::{Github, Mirror, Relay};
+        assert_eq!(AUTO_SOURCE_ORDER, [Mirror, Relay, Github]);
+    }
+
+    #[test]
     fn auto_source_falls_back_to_github_without_mixing_identity() {
         let settings = AppSettings {
             codex_payload_source_kind: CodexPayloadSourceKind::Auto,
@@ -6464,9 +6559,9 @@ mod tests {
                 attempts.push(source_kind);
                 match source_kind {
                     CodexPayloadSourceKind::Mirror => {
-                        panic!("auto source must not resolve the legacy mirror")
+                        Err(AppError::Engine("mirror version differs from approval".into()))
                     }
-                    CodexPayloadSourceKind::Relay => Ok(fake_source_release(source_kind, "1.0.0")),
+                    CodexPayloadSourceKind::Relay => Err(AppError::Engine("stale relay asset mismatch".into())),
                     CodexPayloadSourceKind::Github => Ok(fake_resolved_release()),
                     CodexPayloadSourceKind::Auto => {
                         Err(AppError::Internal("unexpected auto source".to_string()))
@@ -6478,6 +6573,7 @@ mod tests {
         assert_eq!(
             attempts,
             vec![
+                CodexPayloadSourceKind::Mirror,
                 CodexPayloadSourceKind::Relay,
                 CodexPayloadSourceKind::Github
             ]
@@ -6489,158 +6585,28 @@ mod tests {
     }
 
     #[test]
-    fn auto_source_skips_stale_relay_and_selects_a_newer_later_candidate() {
-        let settings = AppSettings {
-            codex_payload_source_kind: CodexPayloadSourceKind::Auto,
-            ..AppSettings::default()
-        };
-        let network = NetworkConfig::direct();
-        let mut attempts = Vec::new();
-        let resolved = resolve_preferred_source_with(
-            &settings,
-            "x64",
-            &network,
-            "26.908.0",
-            |_, _, _, source_kind| {
-                attempts.push(source_kind);
-                match source_kind {
-                    CodexPayloadSourceKind::Mirror => {
-                        panic!("auto source must not resolve the legacy mirror")
-                    }
-                    CodexPayloadSourceKind::Relay => {
-                        Ok(fake_source_release(source_kind, "26.903.0"))
-                    }
-                    CodexPayloadSourceKind::Github => {
-                        Ok(fake_source_release(source_kind, "26.909.0"))
-                    }
-                    CodexPayloadSourceKind::Auto => {
-                        Err(AppError::Internal("unexpected auto source".to_string()))
-                    }
-                }
-            },
-        )
-        .unwrap()
-        .expect("a later newer candidate should be selected");
-
-        assert_eq!(
-            attempts,
-            vec![
-                CodexPayloadSourceKind::Relay,
-                CodexPayloadSourceKind::Github
-            ]
-        );
-        assert_eq!(
-            resolved.identity.source_kind,
-            CodexPayloadSourceKind::Github
-        );
-        assert_eq!(resolved.app_version, "26.909.0");
-    }
-
-    #[test]
-    fn auto_source_with_all_stale_candidates_returns_no_update() {
-        let settings = AppSettings {
-            codex_payload_source_kind: CodexPayloadSourceKind::Auto,
-            ..AppSettings::default()
-        };
-        let network = NetworkConfig::direct();
-        let mut attempts = Vec::new();
-        let resolved = resolve_preferred_source_with(
-            &settings,
-            "x64",
-            &network,
-            "26.908.0",
-            |_, _, _, source_kind| {
-                attempts.push(source_kind);
-                let version = match source_kind {
-                    CodexPayloadSourceKind::Mirror => {
-                        panic!("auto source must not resolve the legacy mirror")
-                    }
-                    CodexPayloadSourceKind::Github => "26.908.0",
-                    CodexPayloadSourceKind::Relay => "26.903.0",
-                    CodexPayloadSourceKind::Auto => "0.0.0",
-                };
-                Ok(fake_source_release(source_kind, version))
-            },
-        )
-        .unwrap();
-
-        assert!(resolved.is_none());
-        assert_eq!(
-            attempts,
-            vec![
-                CodexPayloadSourceKind::Relay,
-                CodexPayloadSourceKind::Github
-            ]
-        );
-    }
-
-    #[test]
-    fn auto_source_reports_incomplete_when_later_fallbacks_fail() {
-        let settings = AppSettings {
-            codex_payload_source_kind: CodexPayloadSourceKind::Auto,
-            ..AppSettings::default()
-        };
-        let network = NetworkConfig::direct();
-        let mut attempts = Vec::new();
-        for relay_version in ["26.903.0", "26.908.0"] {
-            attempts.clear();
-            let error = resolve_preferred_source_with(
-                &settings,
-                "x64",
-                &network,
-                "26.908.0",
-                |_, _, _, source_kind| {
-                    attempts.push(source_kind);
-                    match source_kind {
-                        CodexPayloadSourceKind::Mirror => {
-                            panic!("auto source must not resolve the legacy mirror")
-                        }
-                        CodexPayloadSourceKind::Relay => {
-                            Ok(fake_source_release(source_kind, relay_version))
-                        }
-                        CodexPayloadSourceKind::Github => {
-                            Err(AppError::Engine("github unavailable".to_string()))
-                        }
-                        CodexPayloadSourceKind::Auto => {
-                            Err(AppError::Internal("unexpected auto source".to_string()))
-                        }
-                    }
-                },
-            )
-            .unwrap_err();
-
-            assert!(error.to_string().contains("Codex 更新检查未完成"));
-            assert!(error.to_string().contains("source=github"));
-            assert!(!error.to_string().contains("Codex 更新源均不可用"));
-            assert_eq!(
-                attempts,
-                vec![
-                    CodexPayloadSourceKind::Relay,
-                    CodexPayloadSourceKind::Github
-                ]
-            );
+    fn approved_source_does_not_query_another_latest_after_no_update() {
+        let settings = AppSettings { codex_payload_source_kind: CodexPayloadSourceKind::Auto, ..AppSettings::default() };
+        for approved in ["26.903.0", "26.908.0"] {
+            let found = resolve_preferred_source_with(&settings, "x64", &NetworkConfig::direct(),
+                "26.908.0", |_, _, _, source| {
+                    assert_eq!(source, CodexPayloadSourceKind::Mirror);
+                    Ok(fake_source_release(source, approved))
+                }).unwrap();
+            assert!(found.is_none());
         }
     }
 
     #[test]
-    fn auto_source_reports_incomplete_when_only_later_source_has_no_update() {
-        let settings = AppSettings::default();
-        let error = resolve_preferred_source_with(
-            &settings,
-            "x64",
-            &NetworkConfig::direct(),
-            "26.908.0",
-            |_, _, _, source_kind| match source_kind {
-                CodexPayloadSourceKind::Relay => {
-                    Err(AppError::Engine("relay unavailable".to_string()))
-                }
-                CodexPayloadSourceKind::Github => Ok(fake_source_release(source_kind, "26.908.0")),
-                _ => panic!("unexpected auto source"),
-            },
-        )
-        .unwrap_err();
-        assert!(error.to_string().contains("Codex 更新检查未完成"));
-        assert!(error.to_string().contains("source=relay"));
+    fn approved_github_can_confirm_no_update_when_relay_is_down() {
+        let settings = AppSettings { codex_payload_source_kind: CodexPayloadSourceKind::Auto, ..AppSettings::default() };
+        let result = resolve_preferred_source_with(&settings, "x64", &NetworkConfig::direct(),
+            "26.908.0", |_, _, _, source| match source {
+                CodexPayloadSourceKind::Mirror | CodexPayloadSourceKind::Relay => Err(AppError::Engine("unavailable".into())),
+                CodexPayloadSourceKind::Github => Ok(fake_source_release(source, "26.908.0")),
+                _ => panic!("unexpected source"),
+            }).unwrap();
+        assert!(result.is_none());
     }
 
     #[test]
@@ -6654,22 +6620,125 @@ mod tests {
             "26.908.0",
             |_, _, _, source_kind| {
                 attempts.push(source_kind);
+                if source_kind == CodexPayloadSourceKind::Mirror {
+                    return Err(AppError::Engine("mirror version differs from approval".into()));
+                }
                 assert_eq!(source_kind, CodexPayloadSourceKind::Relay);
                 Ok(fake_source_release(source_kind, "26.909.0"))
             },
         )
         .unwrap()
         .unwrap();
-        assert_eq!(attempts, vec![CodexPayloadSourceKind::Relay]);
+        assert_eq!(attempts, vec![CodexPayloadSourceKind::Mirror, CodexPayloadSourceKind::Relay]);
         assert_eq!(release.identity.source_kind, CodexPayloadSourceKind::Relay);
         assert_eq!(release.app_version, "26.909.0");
+    }
+
+    #[test]
+    #[ignore = "reads the public approval, official one-byte MSIX response, and approved checksum file"]
+    fn live_mainland_direct_resolves_approved_release() {
+        let net = NetworkConfig::direct();
+        let settings = AppSettings::default();
+        let release = resolve_preferred_source(&settings, "x64", &net, "1.0.0").unwrap().unwrap();
+        assert!(source_matches_settings(&settings, &release.identity).unwrap());
+        assert_eq!(release.msix.url, format!("{OFFICIAL_MEDIA_BASE}ChatGPT-x64.msix"));
+        let checksums = fetch_text_with_network_no_redirect(&release.checksums.url, &net).unwrap();
+        assert_eq!(sha256_bytes(checksums.as_bytes()), release.checksums.expected_sha256.unwrap());
+        assert_eq!(find_msix_sha256(&checksums, &release.identity.package_moniker).unwrap().to_ascii_lowercase(), release.msix.expected_sha256.unwrap());
+        println!("direct_check_version={} source={} bytes={}", release.app_version, release.msix.url, release.msix.size);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "requires a captured GitHub release, domestic mirror files and a real factory-signed MSIX"]
+    fn approved_sources_commit_same_real_windows_media() {
+        let snapshots = PathBuf::from(std::env::var_os("CODEX_QA_APPROVAL_DIR").unwrap());
+        let mirror = PathBuf::from(std::env::var_os("CODEX_QA_MIRROR_DIR").unwrap());
+        let approval: RelayLatest =
+            serde_json::from_slice(&fs::read(snapshots.join("candidate-only.json")).unwrap()).unwrap();
+        let manifest = fs::read_to_string(mirror.join("mirror-release.json")).unwrap();
+        let mirror_sums = fs::read_to_string(mirror.join("mirror-checksums.txt")).unwrap();
+        let release_json = fs::read_to_string(snapshots.join("github/release.json")).unwrap();
+        let release_url = format!("https://api.github.com/repos/{}/releases/{}", approval.repository, approval.release_id);
+        let github = resolve_github_release(&|url| {
+            assert_eq!(url, release_url);
+            Ok(release_json.clone())
+        }, &|url| {
+            assert!(url.ends_with("/release-manifest.json"));
+            Ok(manifest.clone())
+        }, &approval.repository, &approval.architecture, &release_url).unwrap();
+        let relay = resolve_relay_descriptor(&|url| {
+            assert!(url.ends_with("/release-manifest.json"));
+            Ok(manifest.clone())
+        }, LEGACY_CODEX_PAYLOAD_BASE_URL, &approval.architecture, &approval).unwrap();
+        let domestic = resolve_mirror_latest(&|url| {
+            if url.ends_with("/latest/checksums") { return Ok(mirror_sums.clone()); }
+            assert!(url.ends_with("/latest/manifest"));
+            Ok(manifest.clone())
+        }, DEFAULT_CODEX_PAYLOAD_BASE_URL, &approval.architecture).unwrap();
+        let relay = require_approved_asset(relay, &approval).unwrap();
+        let github = require_approved_asset(github, &approval).unwrap();
+        let domestic = require_approved_asset(domestic, &approval).unwrap();
+        for source in [&github, &domestic] {
+            assert_eq!(source.app_version, relay.app_version);
+            assert_eq!(source.msix.expected_sha256, relay.msix.expected_sha256);
+        }
+
+        let root = v2_fixture();
+        let (local, tx) = prepare_transaction(&root);
+        let header = format!("HTTP/1.1 206 Partial Content\r\nx-ms-meta-package_identity: OpenAI.Codex\r\nx-ms-meta-package_version: {}\r\nx-ms-meta-architecture: x64\r\nContent-Range: bytes 0-0/{}\r\n\r\n", domestic.identity.msix_version, domestic.msix.size);
+        let manifest_fetch = |url: &str| {
+            assert!(url.ends_with(&format!("/x64/{}/release-manifest.json", approval.release_id)));
+            Ok(manifest.clone())
+        };
+        assert!(resolve_official_media(&manifest_fetch, &|_| Ok(header.replace(&domestic.identity.msix_version, "1.0.0.0")), "x64", &approval).is_err());
+        let official = resolve_official_media(&manifest_fetch, &|url| {
+            assert_eq!(url, "https://persistent.oaistatic.com/codex-app-prod/ChatGPT-x64.msix");
+            Ok(header.clone())
+        }, "x64", &approval).unwrap();
+        let selected = resolve_preferred_source_with(&AppSettings::default(), &approval.architecture,
+            &NetworkConfig::direct(), &local.current_version, |_, _, _, kind| {
+                assert_eq!(kind, CodexPayloadSourceKind::Mirror);
+                require_approved_asset(official.clone(), &approval)
+            }).unwrap().unwrap();
+        let expected = UpdateInfo {
+            channel: ChannelKind::Codex,
+            current_version: local.current_version.clone(),
+            latest_version: selected.app_version.clone(),
+            release_notes: None,
+            size_bytes: Some(selected.msix.size),
+            requires_restart: false,
+            payload: codex_update_payload(&root, &local, &selected.identity).unwrap(),
+        };
+        // Substitute only the two HTTP reads. Windows Authenticode, MSIX identity,
+        // byte checks and the transaction itself use the production implementation.
+        let mut transport = production_apply_transport(&NetworkConfig::direct(), false);
+        let sums_url = selected.checksums.url.clone();
+        transport.fetch_text = Box::new(move |url| {
+            assert_eq!(url, sums_url);
+            Ok(fs::read_to_string(snapshots.join("github/SHA256SUMS-windows.txt")).unwrap())
+        });
+        let msix_url = selected.msix.url.clone();
+        transport.download = Box::new(move |url, dest, limit, progress| {
+            assert_eq!(url, msix_url);
+            let bytes = fs::copy(mirror.join("target.msix"), dest).map_err(|err| err.to_string())?;
+            assert!(bytes <= limit);
+            progress(bytes);
+            Ok(())
+        });
+        apply_transaction_with_transport(&root, &tx, &local, &selected, &expected, &|_, _| {}, &transport).unwrap();
+        let current = require_capability(&root).unwrap();
+        assert_eq!(current.current_version, relay.app_version);
+        assert!(!tx.exists());
+        verify_sha256_sums(&root, &fs::read(root.join(SHA256SUMS_NAME)).unwrap(), &BTreeMap::new()).unwrap();
+        println!("approved_sources=official,github,relay,mirror selected=official version={} signed_msix_commit=passed", current.current_version);
     }
 
     #[test]
     #[ignore = "downloads the current relay MSIX; run explicitly for release acceptance"]
     fn live_relay_direct_update_uses_production_transport_and_commit() {
         let network = NetworkConfig::direct();
-        let settings = AppSettings::default();
+        let settings = AppSettings { codex_payload_source_kind: CodexPayloadSourceKind::Relay, ..AppSettings::default() };
         let mut attempts = Vec::new();
         let release = resolve_preferred_source_with(
             &settings,

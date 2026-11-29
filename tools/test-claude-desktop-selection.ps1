@@ -46,7 +46,7 @@ $profilePath=Join-Path $root 'profile.json'
 $env:CAM_CLAUDE_PICKER_PAIRS=[IO.File]::ReadAllText((Join-Path (Split-Path $source) 'claude_picker_pairs.json'))
 $record=Join-Path $root 'record.json'
 [IO.File]::WriteAllText($nativeHelper,'fixture')
-PutText $record '{"credentialHostVersion":2}'
+PutText $record '{"credentialHostVersion":3}'
 $rows=@('claude-opus-5-5')
 if ($fail -ne 'unqualified-native') {$rows+='local-extra/claude-sonnet-5-5'}
 PutText $profilePath (@{inferenceCredentialHelper=$nativeHelper;inferenceModels=$rows;personal='keep'}|ConvertTo-Json)

@@ -4,7 +4,7 @@
   "version": "1.5.15",
   "sourceCommit": "1ee1a9640175710fff52a3c98b0e6cf9fe459c09",
   "sourceCommitRole": "build-input",
-  "sourceTreeSha256": "f6fd56e90f7894426749769ce7bcfddb59feb43bd12dd61f1f8600b81a2a6cfd",
+  "sourceTreeSha256": "3189e82fdf5aa74ce7b13f8b2e1c103fa5ad995f8b792271fa4cdfa251b38564",
   "sourceDate": "2026-10-06",
   "compatibleCodex": {
     "minCodexVersion": "0.144.0",

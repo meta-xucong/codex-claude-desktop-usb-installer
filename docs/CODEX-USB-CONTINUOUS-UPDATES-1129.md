@@ -28,7 +28,7 @@
 4. 需要新管理器时，旧代号固定在最后一个可用版本，新代号单独发布。首次切换前，将旧的备用源地址固定在旧客户端已经验收的版本。已经发出去的老管理器仍可能自行读取上游 GitHub latest；要让这部分用户也遵守新策略，需要一次管理器升级。以后只有适配规则发生不兼容变化才需要再发管理器。
 5. 撤回时，将对应代号的描述重新指向上一个验收版本，停止推荐故障候选。保留仍被支持的代号及回退目标所用的资产，避免现有按数量清理的逻辑造成下载 404。已安装用户沿用现有恢复流程；撤回更新提示不会自动降级已有安装。
 
-国内镜像可以在后续单独作为同一已验收文件的下载位置。确认其文件与本次验收件一致后再启用；若内容不同，按另一份候选介质验收。这个调整可以稍后做，对本次兼容修复没有依赖。
+自动优先从 OpenAI 官方直链下载，再尝试中继和 GitHub。在发布新的 x64 验收记录时，把已验收的 release-manifest.json 和 SHA256SUMS-windows.txt 放入更新站 `export/approved/windows-v2/x64/<releaseId>/`，核对后原子替换上层 latest.json。大文件由原厂提供。管理器检查更新时只取原厂文件一个字节，按响应头核对包名称、架构、版本和大小；原厂地址滚动到未经放行的版本时继续尝试后续来源。下载和部署仍沿用原 SHA 与签名检查。若以后有获准分发的自有国内节点，编译时可以用 `CODEX_USB_DOMESTIC_MIRROR_URL` 指定提供 `latest/manifest`、`latest/checksums` 和 `latest/win-x64` 的 HTTPS 基址。
 
 ## 如何判定可以上线
 
@@ -42,3 +42,16 @@
 **日常维护成本**。首次接入及修改适配规则时跑完整表格。以后只有桌面介质换版时，固定用同一套发布侧用例跑上个已放行版本到候选的升级、窗口、CUA、IAB、媒体 MCP 和设置保留；选源故障注入等管理器自身测试随相关代码改动再跑。用户机器不承担发布验收。
 
 **发布顺序**。先维持现有可用版本，再修 `26.1120.50957` 的第一个阻塞，跑完整升级及上述功能验收，随后发布适配代号和首份已验收描述。以后例行验收通过只更新描述和介质，失败则保留当前可用版本。本方案限于 Codex 本体更新，不改 Claude 更新、账号、签名器和用户设置格式。
+
+## 发布位置和操作顺序
+
+当前候选对应 `windows-v2`、Windows x64。发布人员可在开发机从项目根目录生成候选记录。将以下路径替换为实际验收的 MSIX。
+
+```powershell
+python tools/codex-update-relay-sync.py --config tools/codex-update-relay-config.json --candidate-release-id 457361894 --tested-msix "<实际验收的 MSIX 路径>"
+```
+
+1. 脚本将候选 JSON 输出到标准输出。保存在 QA 目录，待已签测试盘通过桌面联验后，再将该文件作为 `update-channels/codex/windows-v2/x64/latest.json` 发布到项目 GitHub 仓库的 `main`。
+2. 首次启用时，给边缘服务挂载按版本分开的发布目录并加载对应 Nginx 配置，再启用项目中的同步服务。新的同步目标是 `/srv/codex-update-relay/compatible/windows-v2`。旧管理器继续读原来的 `export/current`。
+3. 核对 `https://update.404token.xyz/__codex_update__/compatible/windows-v2/latest.json` 与 GitHub 记录一致。指定 GitHub 时管理器按记录中的 release ID 定位，指定国内公共镜像时沿用其原生清单格式，并核对 Windows 介质身份。国内公共镜像的设置选项待实体盘验收通过后放行。
+4. 需要撤回时，恢复 GitHub 中上一份已验收记录并同步。备用源保留前一次实际使用的发行文件，清理顺序按启用时间处理。

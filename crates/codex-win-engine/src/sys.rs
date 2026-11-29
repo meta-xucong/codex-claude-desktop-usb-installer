@@ -75,6 +75,8 @@ pub struct CodexLaunchReport {
 
 #[derive(Debug, Clone, Default)]
 pub struct LaunchOptions {
+    #[cfg(windows)]
+    pub usb_job: Option<std::sync::Arc<std::os::windows::io::OwnedHandle>>,
     pub disable_codex_self_updates: bool,
     /// Extra environment variables for the launched Codex process. USB callers
     /// use this only for license-backed MCP credentials and their trusted
@@ -636,13 +638,23 @@ pub fn fetch_text_with_network_no_redirect(
     url: &str,
     network: &NetworkConfig,
 ) -> Result<String, EngineError> {
+    fetch_fixed_resource(url, network, false)
+}
+
+/// Collect metadata from the actual download URL with a bounded one-byte GET.
+pub fn fetch_package_range_headers(url: &str, network: &NetworkConfig) -> Result<String, EngineError> {
+    fetch_fixed_resource(url, network, true)
+}
+
+fn fetch_fixed_resource(url: &str, network: &NetworkConfig, range_headers: bool) -> Result<String, EngineError> {
     let source = url_host(url);
-    let mut output = fetch_text_output(url, network, SchannelRevocationCheck::Strict, &[], false)?;
+    let read = |revocation| fetch_text_output(url, network, revocation, &[], false, range_headers);
+    let mut output = read(SchannelRevocationCheck::Strict)?;
     if is_schannel_revocation_offline(
         output.status.code(),
         String::from_utf8_lossy(&output.stderr).as_ref(),
     ) {
-        output = fetch_text_output(url, network, SchannelRevocationCheck::Disabled, &[], false)?;
+        output = read(SchannelRevocationCheck::Disabled)?;
     }
     if !output.status.success() {
         return Err(EngineError::Io(curl_failure_message(
@@ -683,7 +695,7 @@ pub fn fetch_text_with_network_headers(
     let source = url_host(url);
     log::debug!("fetch Windows text source={source}");
     let mut output =
-        fetch_text_output(url, network, SchannelRevocationCheck::Strict, headers, true)?;
+        fetch_text_output(url, network, SchannelRevocationCheck::Strict, headers, true, false)?;
     let should_retry_without_revocation = {
         let stderr = String::from_utf8_lossy(&output.stderr);
         !output.status.success()
@@ -699,6 +711,7 @@ pub fn fetch_text_with_network_headers(
             SchannelRevocationCheck::Disabled,
             headers,
             true,
+            false,
         )?;
     }
 
@@ -730,6 +743,7 @@ fn fetch_text_output(
     revocation_check: SchannelRevocationCheck,
     headers: &[&'static str],
     follow_redirects: bool,
+    range_headers: bool,
 ) -> Result<std::process::Output, EngineError> {
     // Metadata checks must fail fast enough for the UI to remain responsive
     // when a machine is offline or a regional route is temporarily blocked.
@@ -756,6 +770,9 @@ fn fetch_text_output(
     ]);
     if follow_redirects {
         command.arg("-L");
+    }
+    if range_headers {
+        command.args(["--range", "0-0", "--max-filesize", "1", "--dump-header", "-", "--output", "NUL"]);
     }
     command.arg(url);
     // curl's own --max-time is the primary budget; the outer deadline is a
@@ -5314,7 +5331,8 @@ fn spawn_portable_process(
         );
         let arguments = portable_launch_arguments(options, software_rendering, no_sandbox);
         let desktop_launch =
-            crate::windows_process::spawn_as_desktop_user(exe, &arguments, &environment).map_err(
+            crate::windows_process::spawn_worker(exe, &arguments, &environment,
+                options.usb_job.as_deref().map(std::os::windows::io::AsHandle::as_handle)).map_err(
                 |error| {
                     log::error!(
                         "managed USB Codex desktop-token launch failed exe={} error={error}",

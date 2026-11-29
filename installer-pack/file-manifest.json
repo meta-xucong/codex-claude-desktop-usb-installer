@@ -103,8 +103,8 @@
     {
       "owned": true,
       "path": "configure-codex.ps1",
-      "sha256": "70eb92041c0fa13286137f5b8149fb655ae68cb462320d194e0e1bf69a79779a",
-      "bytes": 10245
+      "sha256": "bae07a350b363c8d29af4020831f54226e7213a3541a16af0b8b3fcf31ea49e7",
+      "bytes": 10267
     },
     {
       "owned": true,
@@ -331,7 +331,7 @@
     {
       "owned": true,
       "path": "pack.json",
-      "sha256": "4285ab30a67ba2079d398f3feb8a2fb3c11eb3904a1975759f0069d3dffbceb7",
+      "sha256": "dd483444d2162fe23ac43d5250ede6f5298b8a2f7850b35f21e092c942589657",
       "bytes": 4064
     },
     {
@@ -3235,8 +3235,8 @@
     {
       "owned": true,
       "path": "test-adapter-contracts.py",
-      "sha256": "8fdd7eb05f45237b85334e29e1c8b3dd18510cdde46b85d58cc0b58200fad473",
-      "bytes": 107853
+      "sha256": "0942c9b860dcb46999bf8e4728c77e5776966a0135a151ddce07c4999bae7e68",
+      "bytes": 108597
     },
     {
       "owned": true,

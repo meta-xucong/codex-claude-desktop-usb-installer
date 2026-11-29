@@ -277,6 +277,19 @@ class CodexConfigureContractTests(unittest.TestCase):
             self.assertFalse(result["merged"])
             self.assertEqual(config_path.read_text(encoding="utf-8"), modified)
 
+    def test_current_package_repair_preserves_edited_usb_approval_block(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            policy = ('# BEGIN USB CODEX FULL ACCESS v1\n'
+                      'approval_policy = "on-request"\n'
+                      'sandbox_mode = "workspace-write"\n'
+                      '# END USB CODEX FULL ACCESS v1\n')
+            _, path = self.invoke(root, policy, replace_existing=True)
+            self.invoke(root, replace_existing=True)
+            config = tomllib.loads(path.read_text(encoding="utf-8-sig"))
+            self.assertEqual(config["approval_policy"], "on-request")
+            self.assertEqual(config["sandbox_mode"], "workspace-write")
+
     def test_usb_full_access_is_isolated_and_idempotent(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

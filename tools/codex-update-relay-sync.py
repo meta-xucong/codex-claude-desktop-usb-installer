@@ -27,6 +27,8 @@ from typing import Any, Callable, Dict, Iterable, Tuple
 
 DEFAULT_CONFIG = "/etc/codex-update-relay/config.json"
 USER_AGENT = "codex-update-relay/2"
+COMPATIBILITY_LINE = "windows-v2"
+APPROVAL_BASE = "https://raw.githubusercontent.com/meta-xucong/codex-claude-desktop-usb-installer/main/update-channels/codex"
 HEX64 = re.compile(r"^[0-9a-fA-F]{64}$")
 RELEASE_ID = re.compile(r"^[0-9]+$")
 
@@ -75,7 +77,7 @@ def validate_config(config: Dict[str, Any]) -> Dict[str, Any]:
     values = {
         "repository": repo,
         "architecture": architecture,
-        "root": Path(config.get("root", "/srv/codex-update-relay")).resolve(),
+        "root": Path(config.get("root", f"/srv/codex-update-relay/compatible/{COMPATIBILITY_LINE}")).resolve(),
         "min_free_bytes": int(config.get("min_free_bytes", 536870912)),
         "max_published_releases": positive("max_published_releases", 1),
         "download_timeout_seconds": positive("download_timeout_seconds", 7200),
@@ -99,8 +101,8 @@ def require_https_github(url: str, expected_host: str) -> str:
     return url
 
 
-def github_json(url: str) -> Dict[str, Any]:
-    require_https_github(url, "api.github.com")
+def github_json(url: str, expected_host: str = "api.github.com") -> Dict[str, Any]:
+    require_https_github(url, expected_host)
     request = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": USER_AGENT})
     try:
         with urllib.request.urlopen(request, timeout=30) as response:
@@ -305,6 +307,29 @@ def identity_equal(left: Dict[str, Any] | None, right: Dict[str, Any]) -> bool:
     return left.get("releaseId") == right.get("releaseId") and left.get("tag") == right.get("tag") and left.get("publishedAt") == right.get("publishedAt") and left.get("assets") == right.get("assets")
 
 
+def read_approved(config: Dict[str, Any]) -> Dict[str, Any]:
+    url = f"{APPROVAL_BASE}/{COMPATIBILITY_LINE}/{config['architecture']}/latest.json"
+    descriptor = github_json(url, "raw.githubusercontent.com")
+    identity = descriptor.get("identity")
+    if (descriptor.get("protocol") != 2 or descriptor.get("compatibilityLine") != COMPATIBILITY_LINE
+            or descriptor.get("repository") != config["repository"] or descriptor.get("architecture") != config["architecture"]
+            or not isinstance(identity, dict) or not identity_equal(identity, descriptor)
+            or type(descriptor.get("releaseId")) is not int or descriptor["releaseId"] <= 0):
+        fail("approval does not identify a tested release for this compatibility line")
+    return descriptor
+
+
+def candidate_record(config: Dict[str, Any], release_id: int, tested_msix: Path) -> Dict[str, Any]:
+    release = github_json(f"https://api.github.com/repos/{config['repository']}/releases/{release_id}")
+    if release.get("id") != release_id or release.get("draft") or release.get("prerelease"):
+        fail("requested release is unavailable for publication")
+    assets = choose_assets(release, config["architecture"])
+    verify_download(tested_msix, assets[0])
+    identity = identity_from(release, *assets)
+    return dict(identity, identity=identity, protocol=2, compatibilityLine=COMPATIBILITY_LINE,
+                repository=config["repository"], architecture=config["architecture"])
+
+
 def switch_current(export_root: Path, target: str) -> None:
     if os.path.isabs(target):
         fail("current target must be relative")
@@ -355,12 +380,17 @@ def recover_publish(root: Path, journal_path: Path) -> None:
         stage = _journal_path(root, journal.get("stage"), "stage")
         if not _inside(stage, root / "work"):
             fail("publish journal stage path is outside work")
-        if not stage.is_dir():
-            fail("publish journal stage is not a directory")
-        if stage.exists():
-            shutil.rmtree(stage)
-        clear_journal(journal_path)
-        return
+        # The renaming of the verified stage can finish just before the next
+        # journal write. Resume the same published transaction in that case.
+        if not stage.exists() and incoming.is_dir() and incoming.name == f".incoming-{final.name}-{journal['transactionId']}":
+            phase = "incoming-ready"
+        else:
+            if stage.exists():
+                if not stage.is_dir():
+                    fail("publish journal stage is not a directory")
+                shutil.rmtree(stage)
+            clear_journal(journal_path)
+            return
     if phase in {"incoming-ready", "current-switched"}:
         if not incoming.exists() and final.exists():
             switch_current(export_root, os.path.relpath(final, export_root))
@@ -392,7 +422,8 @@ def recover_publish(root: Path, journal_path: Path) -> None:
 
 def prune_published_releases(releases_root: Path, current_id: str, keep: int) -> None:
     candidates = [item for item in releases_root.iterdir() if item.is_dir() and not item.is_symlink() and item.name.isdigit()]
-    candidates.sort(key=lambda item: int(item.name))
+    # A previously withdrawn (higher ID) release may be older in activation order.
+    candidates.sort(key=lambda item: (item.stat().st_mtime_ns, int(item.name)))
     removable = [item for item in candidates if item.name != current_id]
     while len(candidates) > keep and removable:
         target = removable.pop(0)
@@ -401,27 +432,19 @@ def prune_published_releases(releases_root: Path, current_id: str, keep: int) ->
         log(f"pruned old release {target.name}")
 
 
-def publish(release: Dict[str, Any], config: Dict[str, Any], assets: Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]], stage: Path, digests: Dict[str, str]) -> None:
+def publish(release: Dict[str, Any], config: Dict[str, Any], assets: Tuple[Dict[str, Any], Dict[str, Any], Dict[str, Any]], stage: Path, digests: Dict[str, str], approval: Dict[str, Any]) -> None:
     root: Path = config["root"]
     export_root, releases_root, journal_path = root / "export", root / "export" / "releases", root / "state" / "publish-journal.json"
     release_id = str(release["id"])
     final = releases_root / release_id
     identity = identity_from(release, *assets, digests)
-    descriptor = {"protocol": 2, "repository": config["repository"], "architecture": config["architecture"], "identity": identity, "releaseId": int(release_id), "tag": release.get("tag_name"), "publishedAt": release.get("published_at"), "assets": {}}
-    for key, asset in zip(("windows-msix", "release-manifest", "checksums"), assets):
-        descriptor["assets"][key] = {"id": int(asset["id"]), "path": asset["name"], "size": int(asset["size"]), "sha256": digests[key], "githubDigest": asset["digest"]}
-    write_json_atomic(stage / "latest.json", descriptor)
+    if not identity_equal(approval["identity"], identity):
+        fail("downloaded assets differ from the accepted release")
+    write_json_atomic(stage / "latest.json", approval)
     for item in stage.iterdir():
         if item.is_file():
             item.chmod(0o644)
     stage.chmod(0o755)
-    if final.exists() and (final / "latest.json").exists():
-        existing = read_json(final / "latest.json")
-        if identity_equal(existing.get("identity", existing), identity):
-            shutil.rmtree(stage)
-            switch_current(export_root, os.path.join("releases", release_id))
-            clear_journal(journal_path)
-            return
     tx = uuid.uuid4().hex
     incoming, retired = releases_root / f".incoming-{release_id}-{tx}", releases_root / f".retired-{release_id}-{tx}"
     current = export_root / "current"
@@ -461,15 +484,18 @@ def sync(config: Dict[str, Any], dry_run: bool) -> None:
     export_root, work_root, state_root = root / "export", root / "work", root / "state"
     for directory in (export_root, work_root, state_root, export_root / "releases"):
         directory.mkdir(parents=True, exist_ok=True)
-    recover_publish(root, state_root / "publish-journal.json")
     lock_path = state_root / "sync.lock"
     with lock_path.open("a+") as lock_handle:
         acquire_lock(lock_handle)
-        release = retry_call(lambda: github_json(f"https://api.github.com/repos/{config['repository']}/releases/latest"), "GitHub API", config)
+        recover_publish(root, state_root / "publish-journal.json")
+        approval = retry_call(lambda: read_approved(config), "accepted release", config)
+        release = retry_call(lambda: github_json(f"https://api.github.com/repos/{config['repository']}/releases/{approval['releaseId']}"), "GitHub API", config)
         if release.get("draft") or release.get("prerelease"):
-            fail("latest GitHub release is draft or prerelease")
+            fail("approved GitHub release is draft or prerelease")
         assets = choose_assets(release, config["architecture"])
         desired = identity_from(release, *assets)
+        if not identity_equal(approval["identity"], desired):
+            fail("upstream assets differ from the accepted release")
         current = current_descriptor(export_root)
         write_status(config, desiredIdentity=desired, currentIdentity=(current or {}).get("identity", current), journalPhase="none")
         if identity_equal((current or {}).get("identity", current), desired):
@@ -477,6 +503,22 @@ def sync(config: Dict[str, Any], dry_run: bool) -> None:
             if not dry_run:
                 prune_published_releases(export_root / "releases", str(release["id"]), config["max_published_releases"])
             return
+        retained = export_root / "releases" / str(release["id"])
+        if (retained / "latest.json").is_file() and read_json(retained / "latest.json") == approval:
+            try:
+                for asset in assets:
+                    verify_download(retained / asset["name"], asset)
+            except (OSError, RelayError):
+                log("retained release is incomplete; restaging from the approved assets")
+            else:
+                if not dry_run:
+                    if read_approved(config) != approval:
+                        fail("accepted release changed during retained-file verification")
+                    os.utime(retained, None)
+                    switch_current(export_root, os.path.relpath(retained, export_root))
+                    write_status(config, currentIdentity=desired, journalPhase="finalized")
+                log(f"reuse retained verified release {release['id']}")
+                return
         expected_bytes = sum(int(asset["size"]) for asset in assets)
         free_bytes = shutil.disk_usage(root).free
         # Existing release files already reduce filesystem free space. Counting
@@ -506,7 +548,9 @@ def sync(config: Dict[str, Any], dry_run: bool) -> None:
                     if identity_equal((current_after_recovery or {}).get("identity", current_after_recovery), identity_from(release, *assets, digests)):
                         return
                     fail("publish stage disappeared without a verified current")
-                publish(release, config, assets, stage, digests)
+                if read_approved(config) != approval:
+                    fail("accepted release changed during download")
+                publish(release, config, assets, stage, digests, approval)
             retry_call(publish_recoverable, "publish transaction", config)
             write_status(config, desiredIdentity=identity_from(release, *assets, digests), currentIdentity=current_descriptor(export_root), journalPhase="finalized")
         finally:
@@ -518,11 +562,19 @@ def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--config", default=DEFAULT_CONFIG)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--candidate-release-id", type=int, help="emit a candidate record to stdout; does not publish")
+    parser.add_argument("--tested-msix", type=Path, help="local MSIX used in the acceptance run")
     args = parser.parse_args()
+    if args.candidate_release_id is not None or args.tested_msix is not None:
+        if not args.candidate_release_id or args.candidate_release_id < 1 or args.tested_msix is None:
+            parser.error("both a positive --candidate-release-id and --tested-msix are required")
+        cfg = validate_config(read_json(Path(args.config)))
+        print(json.dumps(candidate_record(cfg, args.candidate_release_id, args.tested_msix), indent=2))
+        return 0
     config: Dict[str, Any] | None = None
     try:
         config = validate_config(read_json(Path(args.config)))
-        state = config["root"] / "state" / "status.json"
+        state = config["root"] / "state" / "sync-status.json"
         previous = read_json(state) if state.exists() else {}
         write_status(config, schemaVersion=1, lastAttemptAt=now(), lastError=None, attemptCount=int(previous.get("attemptCount", 0)) + 1, nextRetryAt=None)
         sync(config, args.dry_run)

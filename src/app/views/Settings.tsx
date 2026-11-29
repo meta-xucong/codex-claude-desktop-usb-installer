@@ -60,6 +60,11 @@ const CODEX_PAYLOAD_SOURCES: {
     desc: "settings.codexPayload.source.autoDesc",
   },
   {
+    kind: "mirror",
+    label: "settings.codexPayload.source.mirror",
+    desc: "settings.codexPayload.source.mirrorDesc",
+  },
+  {
     kind: "relay",
     label: "settings.codexPayload.source.relay",
     desc: "settings.codexPayload.source.relayDesc",
@@ -501,7 +506,7 @@ export function Settings({
                 </button>
               ))}
             </div>
-            {s.codexPayloadSourceKind !== "github" ? (
+            {s.codexPayloadSourceKind === "auto" || s.codexPayloadSourceKind === "relay" ? (
               <div className="row" style={{ display: "block" }}>
                 <div className="rtitle" style={{ marginBottom: 8 }}>
                   {t("settings.codexPayload.relayUrl")}

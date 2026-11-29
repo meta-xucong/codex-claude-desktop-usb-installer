@@ -1757,6 +1757,7 @@ fn launch_codex_with_cdp(
                 let report = codex_win_engine::launch_codex_with_options_and_before_spawn(
                     &detected,
                     codex_win_engine::LaunchOptions {
+                        usb_job: usb_authorization.as_ref().map(|auth| auth.codex_job()).transpose()?,
                         disable_codex_self_updates: disable_self_updates || usb_mode,
                         environment: launch_environment,
                         usb_integrity_transaction: usb_mode,

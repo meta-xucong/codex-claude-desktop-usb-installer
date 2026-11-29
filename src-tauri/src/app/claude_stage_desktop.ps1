@@ -84,8 +84,37 @@ function AssertProtected($path) {
         }
     }
 }
-function VerifyFile($path,$digest) {
-    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -ine $digest) { throw 'Media does not match release' }
+function StageReleaseFile($part,$localPath,$localDigest,$url,$target,$digest,[bool]$update,$officialUrl) {
+    if (!$update -or ($localDigest -ieq $digest -and [IO.File]::Exists($localPath))) {
+        if ($update) { [Console]::Out.WriteLine("progress local-$part") }
+        $script:phase='local-'+$part
+        try {
+            [IO.File]::Copy($localPath,$target)
+            if ((Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash -ieq $digest) { return }
+            if (!$update) { throw 'Media does not match release' }
+        } catch {
+            $code=$_.Exception.GetBaseException().HResult -band 65535
+            if (!$update -or $code -notin 2,3,5,32,33) { throw }
+        }
+        [IO.File]::Delete($target)
+    }
+    $script:phase=$part
+    if ($officialUrl) {
+        try {
+            GetReleaseFile $url $target $part
+            if ((Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash -ieq $digest) { return }
+        } catch {
+            $e=$_.Exception
+            while ($e -and $e -isnot [Net.WebException] -and $e -isnot [IO.EndOfStreamException]) { $e=$e.InnerException }
+            if (!$e) { throw }
+        }
+        [IO.File]::Delete($target)
+        [Console]::Out.WriteLine("progress official-$part")
+        $url=$officialUrl
+    }
+    GetReleaseFile $url $target $part
+    $script:phase='verify'
+    if ((Get-FileHash -LiteralPath $target -Algorithm SHA256 -ErrorAction Stop).Hash -ine $digest) { throw 'Media does not match release' }
 }
 function ExpandOfficialDesktop($setup,$target,$desktop) {
     # Read the Squirrel DATA resource as data; do not execute the per-user installer as administrator.
@@ -170,19 +199,22 @@ try {
         [void][IO.Directory]::CreateDirectory($stage)
         $setup=Join-Path $stage 'desktop.exe'
         $archive=Join-Path $stage 'code.zst'
+        $desktopOrigin=$null
+        $codeOrigin=$null
         if ($isUpdate) {
-            $phase='desktop'
-            GetReleaseFile ($feed+$v+'/desktop.exe') $setup $phase
-            $phase='code'
-            GetReleaseFile ($feed+$v+'/code.zst') $archive $phase
-        } else {
-            [IO.File]::Copy((Join-Path $env:CAM_CLAUDE_MEDIA 'Claude-6.28899.6-x64.exe'),$setup)
-            [IO.File]::Copy((Join-Path $env:CAM_CLAUDE_MEDIA 'claude-code-2.1.330.zst'),$archive)
+            $fileName=$pair.desktopFile
+            if (!$fileName -and $pair.exe -ceq $bundled.exe) { $fileName='Claude-2f5fc59b2d1c672dd9dced86720c50f48cca0cf9.exe' }
+            if ($fileName -cmatch '\AClaude-[a-f0-9]{40}\.exe\z') {
+                $desktopOrigin='https://downloads.claude.ai/releases/win32/x64/'+([version]$v).ToString(3)+'/'+$fileName
+            }
+            $codeOrigin='https://downloads.claude.ai/claude-code-releases/'+$pair.code+'/win32-x64/claude.exe.zst'
         }
+        $phase='desktop'
+        StageReleaseFile $phase (Join-Path $env:CAM_CLAUDE_MEDIA 'Claude-6.28899.6-x64.exe') $bundled.exe ($feed+$v+'/desktop.exe') $setup $pair.exe $isUpdate $desktopOrigin
+        $phase='code'
+        StageReleaseFile $phase (Join-Path $env:CAM_CLAUDE_MEDIA 'claude-code-2.1.330.zst') $bundled.archive ($feed+$v+'/code.zst') $archive $pair.archive $isUpdate $codeOrigin
         $phase='verify'
         if ($isUpdate) { [Console]::Out.WriteLine('progress verify') }
-        VerifyFile $setup $pair.exe
-        VerifyFile $archive $pair.archive
         $sig=Get-AuthenticodeSignature -LiteralPath $setup
         # The bundled installer is pinned to the exact previously vendor-verified WinGet file.
         # Online updates also authenticate the original publisher with Windows.

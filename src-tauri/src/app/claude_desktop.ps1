@@ -3,11 +3,14 @@ $connection = $env:CAM_CLAUDE_CONNECTION
 Remove-Item Env:CAM_CLAUDE_CONNECTION -ErrorAction SilentlyContinue
 $action = $env:CAM_CLAUDE_ACTION
 $base = Join-Path $env:LOCALAPPDATA 'CodexAppManager\claude-desktop'
+$desktopLocal = Join-Path $base 'user-data\Local'
+$desktopRoaming = Join-Path $base 'user-data\Roaming'
+$env:CLAUDE_CONFIG_DIR = Join-Path $base 'user-data\Code'
 $helper = Join-Path $base 'Get-UsbClaudeCredential.ps1'
 $nativeHelper = Join-Path $base 'Get-UsbClaudeCredential.exe'
 $bundledVersion = '6.28899.6.0'
 $record = Join-Path $base 'connection.json'
-$library = Join-Path $env:LOCALAPPDATA 'Claude-3p\configLibrary'
+$library = Join-Path $desktopLocal 'Claude-3p\configLibrary'
 $profileId = '00000000-0000-4000-8000-000000157210'
 $profilePath = Join-Path $library ($profileId + '.json')
 $metaPath = Join-Path $library '_meta.json'
@@ -93,17 +96,27 @@ function SelectedProfileMatches($profile = (ReadJson $profilePath)) {
 function ProfileReady([switch]$alreadySelected) {
     if (!$alreadySelected -and !(SelectedProfileMatches)) { return $false }
     foreach ($dir in 'Claude','Claude-3p') {
-        $desktop = ReadJson (Join-Path $env:LOCALAPPDATA "$dir\claude_desktop_config.json")
+        $desktop = ReadJson (Join-Path $desktopLocal "$dir\claude_desktop_config.json")
         if ($desktop.deploymentMode -cne '3p') { return $false }
     }
     return $true
 }
 function ConfigureDesktopProvider {
     $previous = if (SelectedProfileMatches) {ReadJson $profilePath}
+    if (!$previous -and ![IO.File]::Exists($profilePath) -and [IO.File]::Exists($record)) {
+        # Import only this installer's previously selected provider preferences.
+        $oldLibrary = Join-Path $env:LOCALAPPDATA 'Claude-3p\configLibrary'
+        $old = ReadJson (Join-Path $oldLibrary ($profileId+'.json'))
+        if ((ReadJson (Join-Path $oldLibrary '_meta.json')).appliedId -ceq $profileId -and
+            $old.inferenceProvider -ceq 'gateway' -and !$old.inferenceGatewayApiKey -and
+            $old.inferenceCredentialHelper -iin @($helper,$nativeHelper) -and
+            ($old.inferenceGatewayBaseUrl -ceq 'https://404token.xyz' -or $old.inferenceGatewayBaseUrl -cmatch '^http://127\.0\.0\.1:[1-9][0-9]{3,4}$')) { $previous=$old }
+    }
     $start = [Diagnostics.ProcessStartInfo]::new($env:CAM_CLAUDE_SWITCH, '--usb-prepare-claude-desktop')
     $start.UseShellExecute = $false
     $start.CreateNoWindow = $true
     $start.EnvironmentVariables['CODEX_USB_CCSWITCH_MODE'] = 'usb'
+    $start.EnvironmentVariables['LOCALAPPDATA'] = $desktopLocal
     $start.EnvironmentVariables['CCSWITCH_USB_CODEX_HOME'] = $env:CAM_CLAUDE_CODEX_HOME
     $start.EnvironmentVariables['CODEX_USB_EXPECTED_CODEX_HOME'] = $env:CAM_CLAUDE_CODEX_HOME
     $start.EnvironmentVariables['CCSWITCH_404TOKEN_DEVICE_KEY'] = $connection
@@ -139,8 +152,8 @@ function InstallNativeCredentialHost([switch]$forModelRelay) {
         if ([IO.File]::Exists($nativeHelper)) {[IO.File]::Replace($tmp,$nativeHelper,[NullString]::Value)} else {[IO.File]::Move($tmp,$nativeHelper)}
     } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
     $connectionRecord = ReadJson $record
-    $connectionRecord | Add-Member -Force NoteProperty credentialHostVersion 2
-    if ($forModelRelay) { $connectionRecord | Add-Member -Force NoteProperty modelRelayHelperVersion 1 }
+    $connectionRecord | Add-Member -Force NoteProperty credentialHostVersion 3
+    if ($forModelRelay) { $connectionRecord | Add-Member -Force NoteProperty modelRelayHelperVersion 2 }
     PutText $record ($connectionRecord | ConvertTo-Json -Compress)
 }
 function SetDesktopHelper {
@@ -149,7 +162,7 @@ function SetDesktopHelper {
     $required=$helper
     if ($classic -or $profile.inferenceGatewayBaseUrl -clike 'http://127.0.0.1:*') {
         $required=$nativeHelper
-        if (![IO.File]::Exists($nativeHelper) -or (ReadJson $record).credentialHostVersion -ne 2) {
+        if (![IO.File]::Exists($nativeHelper) -or (ReadJson $record).credentialHostVersion -ne 3) {
             if (!$env:CAM_CLAUDE_HELPER_EXE) {exit 52}
             InstallNativeCredentialHost
         }
@@ -349,10 +362,10 @@ function SelectDesktop([string]$v) {
     $script:exe=Join-Path $folder 'app\claude.exe'
     if (![IO.File]::Exists($exe)) {throw 'Missing desktop executable'}
     $script:codeVersion=[version]($pair.code+'.0')
-    $script:runtime=Join-Path $env:LOCALAPPDATA ('Claude-3p\claude-code\'+$pair.code+'\'+$pair.archive.Substring(0,12))
+    $script:runtime=Join-Path $desktopLocal ('Claude-3p\claude-code\'+$pair.code+'\'+$pair.archive.Substring(0,12))
     $script:classic = $v -ceq '1.4758.0.0'
     $script:selectedPair = $v+'/'+$pair.code
-    if ($classic) { $script:runtime=Join-Path $env:LOCALAPPDATA ('Claude-3p\claude-code\'+$pair.code) }
+    if ($classic) { $script:runtime=Join-Path $desktopLocal ('Claude-3p\claude-code\'+$pair.code) }
 }
 function FindClassicGit {
     foreach ($dir in @((Join-Path $env:ProgramFiles 'Git'),(Join-Path $env:LOCALAPPDATA 'Programs\Git'))) {
@@ -409,7 +422,12 @@ function WaitForDesktop($path,[switch]$seed) {
     $info=[Diagnostics.ProcessStartInfo]::new($path)
     $info.WorkingDirectory=Split-Path $path
     $info.UseShellExecute=$false
-    $info.EnvironmentVariables['CLAUDE_USER_DATA_DIR'] = Join-Path $env:LOCALAPPDATA 'Claude-3p'
+    # Signed Desktop uses LocalAppData for 3p; Electron and Code also have their own stores.
+    $info.EnvironmentVariables['LOCALAPPDATA'] = $desktopLocal
+    $info.EnvironmentVariables['APPDATA'] = $desktopRoaming
+    $desktopData = Join-Path $desktopLocal 'Claude-3p'
+    $info.EnvironmentVariables['CLAUDE_USER_DATA_DIR'] = $desktopData
+    $info.Arguments = '--user-data-dir="' + $desktopData + '"'
     $gitDir = if ($classic) { FindClassicGit }
     if ($gitDir) {
         $info.EnvironmentVariables['CLAUDE_CODE_GIT_BASH_PATH'] = Join-Path $gitDir 'bin\bash.exe'
@@ -470,7 +488,7 @@ function CompleteSelection($item) {
         }
         if ($migrate) {
             if (!$env:CAM_CLAUDE_MODEL_REQUEST) {exit 55}
-            if ((ReadJson $record).modelRelayHelperVersion -ne 1 -or ![IO.File]::Exists($nativeHelper)) {
+            if ((ReadJson $record).modelRelayHelperVersion -ne 2 -or ![IO.File]::Exists($nativeHelper)) {
                 InstallNativeCredentialHost -forModelRelay
             }
         }
@@ -569,7 +587,7 @@ try {
             if ($action -ceq 'models') {
                 $request = ConvertFrom-Json $env:CAM_CLAUDE_MODEL_REQUEST
                 if ($request.relayUrl) {
-                    if (![IO.File]::Exists($nativeHelper) -or $prev.modelRelayHelperVersion -ne 1) {
+                    if (![IO.File]::Exists($nativeHelper) -or $prev.modelRelayHelperVersion -ne 2) {
                         if (!$env:CAM_CLAUDE_HELPER_EXE) {exit 52}
                         InstallNativeCredentialHost -forModelRelay
                     }
@@ -584,7 +602,7 @@ try {
     }
     if ($action -ceq 'open') {
         if ($pending -or !$ready) {exit 28}
-        if ($classic -and $prev.credentialHostVersion -ne 2) {
+        if ($classic -and $prev.credentialHostVersion -ne 3) {
             if (!$env:CAM_CLAUDE_HELPER_EXE) {exit 52}
             InstallNativeCredentialHost
         }
