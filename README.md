@@ -2,7 +2,9 @@
 
 Windows x64 双客户端开发仓库。管理器提供「一键安装 Codex 和 Claude」以及两个独立的启动入口。本仓库的起点是 2026-11-23 的双客户端开发源码。纯 Codex 发行线由[原仓库的稳定标签](https://github.com/meta-xucong/codex-desktop-usb-installer/tree/usb-runtime-261117-1122)维护。
 
-当前源码基线对应 `usb-claude-manual-effort-1128`。随包 Codex 为 `26.1111.21308`；Claude Desktop 为 `6.28899.6`，配套 Code 为 `2.1.330`。该版 Claude 默认只保留原生模型，手动添加的第三方模型按探测结果提供思考强度选项。
+当前源码对应 32G 双端包 `usb-update-sources-1129`。随包 Codex 为 `26.1120.50957`，Claude Desktop 为 `6.28899.6.0`，配套 Code 为 `2.1.330`。Claude 默认展示原生模型，手动添加的第三方模型按探测结果提供思考强度选项。
+
+Codex 自动更新只选择已放行的 Windows x64 版本。默认优先从大陆可访问的 OpenAI 官方地址下载，同一版本也可通过备用源获取。Claude 更新时一起处理桌面和配套 Code 运行时。[Codex 版本放行清单](update-channels/codex/windows-v2/x64/latest.json)
 
 ## 开发入口
 

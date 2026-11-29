@@ -1,4 +1,4 @@
-//! Only manager-launched Claude trees belong to the signed USB lease.
+//! Separate per-lease jobs for the two managed desktops. Only Claude grants credential access.
 use std::{
     ffi::OsString,
     io,
@@ -8,7 +8,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 use windows_sys::Win32::{
-    Foundation::{GetLastError, ERROR_ALREADY_EXISTS},
+    Foundation::{GetLastError, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND},
     System::{
         JobObjects::{
             CreateJobObjectW, IsProcessInJob, JobObjectBasicAccountingInformation,
@@ -16,20 +16,22 @@ use windows_sys::Win32::{
             SetInformationJobObject, TerminateJobObject, JOBOBJECT_BASIC_ACCOUNTING_INFORMATION,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
         },
-        SystemServices::JOB_OBJECT_TERMINATE,
+        SystemServices::{JOB_OBJECT_QUERY, JOB_OBJECT_TERMINATE},
         Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     },
 };
 
 const WINDOW_PID: u32 = 0x4000_0000;
-static SESSION: Mutex<Option<(uuid::Uuid, Arc<OwnedHandle>)>> = Mutex::new(None);
-fn name(id: uuid::Uuid) -> Vec<u16> {
-    format!("Local\\CodexUsbClaude-{id}\0")
+type Session = Mutex<Option<(uuid::Uuid, Arc<OwnedHandle>)>>;
+static SESSION: Session = Mutex::new(None);
+static CODEX: Session = Mutex::new(None);
+fn name(id: uuid::Uuid, desktop: &str) -> Vec<u16> {
+    format!("Local\\CodexUsb{desktop}-{id}\0")
         .encode_utf16()
         .collect()
 }
-fn create(id: uuid::Uuid) -> io::Result<OwnedHandle> {
-    let raw = unsafe { CreateJobObjectW(std::ptr::null(), name(id).as_ptr()) };
+fn create(id: uuid::Uuid, desktop: &str) -> io::Result<OwnedHandle> {
+    let raw = unsafe { CreateJobObjectW(std::ptr::null(), name(id, desktop).as_ptr()) };
     if raw.is_null() {
         return Err(io::Error::last_os_error());
     }
@@ -37,9 +39,11 @@ fn create(id: uuid::Uuid) -> io::Result<OwnedHandle> {
     let job = unsafe { OwnedHandle::from_raw_handle(raw) };
     if existed {
         return Err(io::Error::other(
-            "Claude session job already belongs to another owner",
+            "Desktop job already belongs to another owner",
         ));
     }
+    // A manager restart alone must never close a running Codex session.
+    if desktop == "Codex" { return Ok(job); }
     let mut limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     if unsafe {
@@ -79,29 +83,49 @@ pub fn contains(pid: u32) -> bool {
         .is_some_and(|(_, job)| owns(job, pid).unwrap_or(false))
 }
 pub fn keep_background() -> bool {
-    SESSION
+    [&SESSION, &CODEX].into_iter().any(|session| session
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .is_some_and(|(_, job)| Arc::strong_count(job) > 1 || active(job).unwrap_or(true))
+        .is_some_and(|(_, job)| Arc::strong_count(job) > 1 || active(job).unwrap_or(true)))
 }
 pub fn release() {
     SESSION.lock().unwrap_or_else(|e| e.into_inner()).take();
+    CODEX.lock().unwrap_or_else(|e| e.into_inner()).take();
 }
-pub fn stop_lease(lease: &str) {
-    let Ok(id) = uuid::Uuid::parse_str(lease) else {
-        return;
-    };
-    let raw = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE, 0, name(id).as_ptr()) };
-    if !raw.is_null() {
-        let job = unsafe { OwnedHandle::from_raw_handle(raw) };
-        if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 {
-            log::error!(
-                "Could not close managed Claude session: {}",
-                io::Error::last_os_error()
-            );
+fn stop_job(id: uuid::Uuid, desktop: &str) -> io::Result<bool> {
+    let raw = unsafe { OpenJobObjectW(JOB_OBJECT_TERMINATE | JOB_OBJECT_QUERY, 0, name(id, desktop).as_ptr()) };
+    if raw.is_null() {
+        let error = io::Error::last_os_error();
+        return if error.raw_os_error() == Some(ERROR_FILE_NOT_FOUND as i32) { Ok(true) } else { Err(error) };
+    }
+    let job = unsafe { OwnedHandle::from_raw_handle(raw) };
+    if !active(&job)? { return Ok(true); }
+    if unsafe { TerminateJobObject(job.as_raw_handle(), 1) } == 0 { return Err(io::Error::last_os_error()); }
+    Ok(!active(&job)?)
+}
+pub fn stop_lease(lease: &str) -> bool {
+    let Ok(id) = uuid::Uuid::parse_str(lease) else { return false };
+    let mut stopped = true;
+    for desktop in ["Claude", "Codex"] {
+        match stop_job(id, desktop) {
+            Ok(empty) => stopped &= empty,
+            Err(error) => { log::warn!("USB guard {desktop} shutdown pending: {error}"); stopped = false; }
         }
     }
+    stopped
+}
+fn session_job(session: &Session, id: uuid::Uuid, desktop: &str) -> io::Result<Arc<OwnedHandle>> {
+    let mut state = session.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((owner, job)) = state.as_ref() {
+        if *owner == id { return Ok(job.clone()); }
+    }
+    let job = Arc::new(create(id, desktop)?);
+    *state = Some((id, job.clone()));
+    Ok(job)
+}
+pub fn codex_job(lease: uuid::Uuid) -> io::Result<Arc<OwnedHandle>> {
+    session_job(&CODEX, lease, "Codex")
 }
 fn owns(job: &OwnedHandle, pid: u32) -> io::Result<bool> {
     let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
@@ -121,13 +145,7 @@ pub fn launch(
     args: &[OsString],
     env: &[(OsString, OsString)],
 ) -> io::Result<u32> {
-    let job = {
-        let mut state = SESSION.lock().unwrap_or_else(|e| e.into_inner());
-        if state.as_ref().is_none_or(|(id, _)| *id != lease) {
-            *state = Some((lease, Arc::new(create(lease)?)));
-        }
-        state.as_ref().unwrap().1.clone()
-    };
+    let job = session_job(&SESSION, lease, "Claude")?;
     let result = codex_win_engine::run_in_desktop_job(exe, args, env, job.as_handle())?;
     if result & 0xc000_0000 == WINDOW_PID {
         return Ok(if owns(&job, result ^ WINDOW_PID)? {
@@ -180,17 +198,30 @@ mod tests {
             0
         );
         let child = std::fs::read_to_string(&pid_file).unwrap().parse().unwrap();
-        std::fs::remove_file(pid_file).unwrap();
+        std::fs::remove_file(&pid_file).unwrap();
         assert!(contains(child));
         assert!(!contains(personal.0.id()));
+        let codex = codex_job(id).unwrap();
+        let codex_child = codex_win_engine::run_in_desktop_job(ps, &args,
+            &[("QA_CHILD_PID".into(), pid_file.as_os_str().into())], codex.as_handle()).unwrap() ^ WINDOW_PID;
+        std::fs::remove_file(&pid_file).unwrap();
+        assert!(owns(&codex, codex_child).unwrap());
+        assert!(!contains(codex_child));
+        drop(codex);
         assert!(keep_background());
-        stop_lease(&uuid::Uuid::new_v4().to_string());
+        assert!(stop_lease(&uuid::Uuid::new_v4().to_string()));
+        use crate::app::usb_guard::next_disconnect_state;
+        let missing = next_disconnect_state(None, false, 0, 60_000);
+        let recovered = next_disconnect_state(missing.missing_since_ms, true, 59_999, 60_000);
+        assert!(!recovered.expired && recovered.missing_since_ms.is_none());
+        assert!(contains(child));
         assert!(keep_background());
-        stop_lease(&id.to_string());
+        assert!(next_disconnect_state(Some(75_000), false, 135_000, 60_000).expired);
         let limit = Instant::now() + Duration::from_secs(5);
-        while keep_background() && Instant::now() < limit {
+        while !stop_lease(&id.to_string()) && Instant::now() < limit {
             std::thread::sleep(Duration::from_millis(20));
         }
+        assert!(stop_lease(&id.to_string()));
         assert!(!keep_background());
         assert!(personal.0.try_wait().unwrap().is_none());
     }

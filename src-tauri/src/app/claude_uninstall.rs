@@ -189,7 +189,7 @@ fn remove(machine: &Path, local: &Path, roaming: &Path, shared: bool, notes: &mu
     if base.try_exists().map_err(|e| e.to_string())? && entries(&base)?.is_empty() {
         remove_empty_directory(&base)?;
     }
-    notes.push("已解除本机受管 Claude 的启动与账号连接。".into());
+    notes.push("已清理本机 U 盘版 Claude 专用会话目录，并解除其账号连接。".into());
     Ok(())
 }
 
@@ -237,6 +237,33 @@ mod tests {
             "inferenceCredentialHelper": helper
         }).to_string()).unwrap();
         lib
+    }
+
+    #[test]
+    fn uninstall_removes_only_this_hosts_managed_chat_history_and_retries_locked_file() {
+        let test = TestDir::new();
+        let (machine, _, local, _) = fixture(test.path());
+        let roaming = test.path().join("Roaming");
+        let private = local.join("CodexAppManager/claude-desktop/user-data");
+        let second_host = test.path().join("PC-B/Local/CodexAppManager/claude-desktop/user-data");
+        let sessions = ["Local/Claude-3p/local-agent-mode-sessions/account/org/local_1.json",
+            "Local/Claude-3p/claude-code-sessions/account/org/session.json",
+            "Roaming/Claude/IndexedDB/db", "Code/projects/project/1.jsonl"];
+        let independent = [local.join("Claude-3p/local-agent-mode-sessions/account/org/local_1.json"),
+            roaming.join("Claude/IndexedDB/db"), test.path().join(".claude/projects/project/1.jsonl")];
+        for file in sessions.iter().flat_map(|name| [private.join(name),second_host.join(name)])
+            .chain(independent.iter().cloned()) {
+            fs::create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(file, b"fixture history").unwrap();
+        }
+        let busy = fs::OpenOptions::new().read(true).share_mode(1).open(private.join(sessions[0])).unwrap();
+        assert!(remove(&machine, &local, &roaming, false, &mut vec![]).is_err());
+        drop(busy);
+        remove(&machine, &local, &roaming, false, &mut vec![]).unwrap();
+        assert!(!private.exists());
+        for path in sessions.map(|s| second_host.join(s)).into_iter().chain(independent) {
+            assert_eq!(fs::read(path).unwrap(), b"fixture history");
+        }
     }
 
     #[test]

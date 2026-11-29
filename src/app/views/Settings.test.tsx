@@ -298,13 +298,11 @@ describe("Settings runtime contract", () => {
     const sourceGroup = screen.getByRole("radiogroup", {
       name: CATALOG["zh-CN"]["settings.codexPayload.source.header"],
     });
-    expect(
-      within(sourceGroup).queryByRole("radio", {
+    const mirror = within(sourceGroup).getByRole("radio", {
         name: new RegExp(
           `^${CATALOG["zh-CN"]["settings.codexPayload.source.mirror"]}`,
         ),
-      }),
-    ).not.toBeInTheDocument();
+      });
     const relayUrl = screen.getByRole("textbox", {
       name: CATALOG["zh-CN"]["settings.codexPayload.relayUrl"],
     });
@@ -316,6 +314,12 @@ describe("Settings runtime contract", () => {
         ),
       }),
     ).toHaveAttribute("aria-checked", "true");
+
+    await user.click(mirror);
+    await waitFor(() => expect(api.setSettings).toHaveBeenCalledWith(
+      expect.objectContaining({ codexPayloadSourceKind: "mirror", codexPayloadBaseUrl: "https://relay.example.test/codex/" }),
+    ));
+    expect(screen.queryByRole("textbox", { name: CATALOG["zh-CN"]["settings.codexPayload.relayUrl"] })).not.toBeInTheDocument();
 
     await user.click(
       within(sourceGroup).getByRole("radio", {
@@ -425,17 +429,17 @@ describe("Settings runtime contract", () => {
     expect(screen.getByRole("button", { name: "清除管理记录" })).toBeInTheDocument();
   });
 
-  it("hides the legacy Codex mirror source choice", async () => {
+  it("shows the persisted domestic mirror choice when settings reopen", async () => {
     const load = deferred<AppSettings>();
     api.getSettings.mockReturnValueOnce(load.promise);
     renderSettings();
-    load.resolve(settings({ source: "auto" }));
+    load.resolve(settings({ source: "auto", codexPayloadSourceKind: "mirror" }));
     await waitFor(() => expect(screen.queryByText("正在加载设置…")).not.toBeInTheDocument());
 
     const sourceGroup = screen.getByRole("radiogroup", { name: "来源策略" });
     expect(
-      within(sourceGroup).queryByRole("radio", { name: /^国内镜像/ }),
-    ).not.toBeInTheDocument();
+      within(sourceGroup).getByRole("radio", { name: /^大陆直连/ }),
+    ).toHaveAttribute("aria-checked", "true");
     expect(within(sourceGroup).getByRole("radio", { name: /^自动/ })).toBeInTheDocument();
     expect(within(sourceGroup).getByRole("radio", { name: /^Relay/ })).toBeInTheDocument();
     expect(within(sourceGroup).getByRole("radio", { name: /^GitHub/ })).toBeInTheDocument();

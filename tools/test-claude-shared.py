@@ -164,7 +164,7 @@ CompleteSelection (ReadJson $journal)
 """
         native_exe = str(self.base / "helper.exe")
         Path(native_exe).touch()
-        shared.save(self.base / "connection.json", {"credentialHostVersion":2, "modelRelayHelperVersion":1})
+        shared.save(self.base / "connection.json", {"credentialHostVersion":3, "modelRelayHelperVersion":2})
         driver = self.base / "driver.ps1"
         driver.write_text(script, encoding="utf-8-sig")
         preferred = {"name":"gemini-4-neon","labelOverride":"My Neon"}
@@ -224,12 +224,13 @@ CompleteSelection (ReadJson $journal)
         shared.write_file(base / "desktop-version", b"6.28899.6.0")
         shared.write_file(base / "shared/ready-v1", b"fixture|pipe|shared-v4")
         shared.save(self.base / "6.28899.6.0/release.json", {})
-        library = local / "Claude-3p/configLibrary"
+        private_local = base / "user-data/Local"
+        library = private_local / "Claude-3p/configLibrary"
         profile_id = "00000000-0000-4000-8000-000000157210"
         path = library / (profile_id+".json")
         shared.save(library / "_meta.json", {"appliedId":profile_id})
         for name in ("Claude", "Claude-3p"):
-            shared.save(local / name / "claude_desktop_config.json", {"deploymentMode":"3p"})
+            shared.save(private_local / name / "claude_desktop_config.json", {"deploymentMode":"3p"})
         native = ["claude-opus-5-5","claude-sonnet-5-5","claude-haiku-5-5"]
         original = {"inferenceProvider":"gateway","inferenceGatewayBaseUrl":"https://404token.xyz",
                     "inferenceCredentialHelper":str(helper),"inferenceModels":native,"theme":"existing"}
@@ -277,6 +278,60 @@ CompleteSelection (ReadJson $journal)
         env["CAM_CLAUDE_MODEL_REQUEST"] = json.dumps({"operation":"reset"})
         self.assertEqual(run("models"),0)
         self.assertEqual(shared.read_json(path), original)
+
+    @unittest.skipUnless(os.name == "nt", "Windows desktop worker")
+    def test_managed_desktop_and_code_write_history_only_under_the_private_user_root(self):
+        # Launch a real child with the production worker; only the Desktop itself is a fixture.
+        app = ROOT / "src-tauri/src/app/claude_desktop.ps1"
+        head = app.read_text(encoding="utf-8").split("try {\n    $syncOnly=", 1)[0]
+        driver = self.base / "open.ps1"
+        driver.write_text(head + r"""
+function SetNativeDefaults {}
+function RunningApp {
+    if ([IO.File]::Exists($env:QA_OBSERVED)) {
+        [pscustomobject]@{Id=123;MainWindowHandle=1;Responding=$true}
+    }
+}
+WaitForDesktop $env:QA_DESKTOP
+""", encoding="utf-8-sig")
+        src = self.base / "Desktop.cs"
+        src.write_text(r"""
+using System;
+using System.IO;
+class Desktop {
+    static void Main(string[] args) {
+        string local = Environment.GetEnvironmentVariable("LOCALAPPDATA");
+        string roaming = Environment.GetEnvironmentVariable("APPDATA");
+        string code = Environment.GetEnvironmentVariable("CLAUDE_CONFIG_DIR");
+        string desktop = Environment.GetEnvironmentVariable("CLAUDE_USER_DATA_DIR");
+        foreach (var file in new[] {Path.Combine(desktop, @"local-agent-mode-sessions\chat.json"),
+                Path.Combine(code, @"projects\fixture\chat.jsonl")}) {
+            Directory.CreateDirectory(Path.GetDirectoryName(file));
+            File.WriteAllText(file, "test conversation");
+        }
+        File.WriteAllLines(Environment.GetEnvironmentVariable("QA_OBSERVED"),
+            new[] { local, roaming, code, desktop, args[0] });
+    }
+}""", encoding="utf-8")
+        image = self.base / "Desktop.exe"
+        compiler = Path(os.environ["SystemRoot"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+        subprocess.run([compiler, "/nologo", "/target:winexe", f"/out:{image}", src], check=True)
+        observed = self.base / "paths.txt"
+        shell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+        run = subprocess.run([shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "RemoteSigned", "-File", driver],
+                       env=dict(os.environ, QA_OBSERVED=str(observed), QA_DESKTOP=str(image)),
+                       capture_output=True, timeout=50)
+        self.assertEqual(run.returncode, 0, run.stderr.decode(errors="replace"))
+        local = Path(os.environ["LOCALAPPDATA"])
+        root = local / "CodexAppManager/claude-desktop/user-data"
+        desktop = root / "Local/Claude-3p"
+        self.assertEqual(observed.read_text(encoding="utf-8-sig").splitlines(), [
+            str(root / "Local"), str(root / "Roaming"), str(root / "Code"), str(desktop),
+            "--user-data-dir=" + str(desktop)])
+        self.assertTrue((desktop / "local-agent-mode-sessions/chat.json").is_file())
+        self.assertTrue((root / "Code/projects/fixture/chat.jsonl").is_file())
+        self.assertFalse((local / "Claude-3p/local-agent-mode-sessions/chat.json").exists())
+        self.assertFalse((self.claude / "projects/fixture/chat.jsonl").exists())
 
     def test_explicit_and_recovered_model_defaults_are_local(self):
         first = {"name": "claude-haiku-5-5", "supports1m": True}
@@ -432,7 +487,7 @@ function WaitForDesktop {Note 'open'; return 1234}
         env["CAM_CLAUDE_HELPER_EXE"] = "bmV3"
         self.assertEqual(run("desktop"), 0)
         self.assertEqual(native.read_bytes(), b"new")
-        self.assertEqual(shared.read_json(record), {**binding, "credentialHostVersion": 2})
+        self.assertEqual(shared.read_json(record), {**binding, "credentialHostVersion": 3})
         env.pop("CAM_CLAUDE_HELPER_EXE")
         self.assertEqual(run("desktop"), 0)
         self.assertEqual(shared.read_json(profile)["inferenceModels"], ["existing"])

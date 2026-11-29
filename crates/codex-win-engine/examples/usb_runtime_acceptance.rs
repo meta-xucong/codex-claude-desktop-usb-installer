@@ -10,7 +10,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let install = root.join("apps/Codex");
     let home = root.join("home");
     match action {
-        "install" => {
+        "install" | "test-rollback-before-commit" => {
             let package = PathBuf::from(args.get(3).ok_or("missing verified MSIX")?);
             let shim = PathBuf::from(args.get(4).ok_or("missing entry shim")?);
             let signature = engine::verify_openai_authenticode(&package)?;
@@ -19,13 +19,21 @@ fn main() -> Result<(), Box<dyn Error>> {
             }
             fs::create_dir_all(&root)?;
             let trusted_shim = root.join("CodexEntryShim.exe");
-            fs::copy(shim, &trusted_shim)?;
+            // A signed test volume already supplies this exact shim in its root.
+            if !trusted_shim.exists() || fs::canonicalize(&shim)? != fs::canonicalize(&trusted_shim)? {
+                fs::copy(&shim, &trusted_shim)?;
+            }
             let before = fs::read(home.join("config.toml")).ok();
             let mut options = engine::PortableInstallOptions::usb_offline();
             options.usb_entry_shim = Some(trusted_shim);
             let report = engine::install_portable_from_msix_with_observer_options(
                 &package, &install, options, &mut |boundary| {
                     println!("boundary={boundary:?}");
+                    if action == "test-rollback-before-commit"
+                        && matches!(boundary, engine::PortableBoundary::BeforeMoveNew { had_previous: true, .. })
+                    {
+                        return Err(engine::EngineError::Install("QA: fail before committing the new desktop".into()));
+                    }
                     Ok(())
                 },
             )?;

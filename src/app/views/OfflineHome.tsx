@@ -1209,6 +1209,8 @@ export function OfflineHome({
   };
   const updateStages = {
     manifest: "dual.updateManifest", desktop: "dual.downloadDesktop", code: "dual.downloadCode",
+    "local-desktop": "dual.localDesktop", "local-code": "dual.localCode",
+    "official-desktop": "dual.officialDesktop", "official-code": "dual.officialCode",
     "retry-desktop": "dual.resumeDesktop", "retry-code": "dual.resumeCode",
     verify: "dual.updateVerify", extract: "dual.updateExtract", activate: "dual.updateActivate",
   } as const;

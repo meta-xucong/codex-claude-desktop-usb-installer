@@ -3401,6 +3401,7 @@ fn launch_installed_codex(
     let Some(report) = open_with_catalog_snapshot(
         &installed,
         codex_win_engine::LaunchOptions {
+            usb_job: usb_authorization.as_ref().map(|auth| auth.codex_job()).transpose()?,
             // A program tree on removable media must never replace itself in
             // place. Scope this to the launched child instead of changing the
             // user's global setting for an unrelated official installation.

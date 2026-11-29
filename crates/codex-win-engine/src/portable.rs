@@ -22,6 +22,8 @@ use crate::EngineError;
 mod runtime_261111;
 #[path = "portable_runtime_261117.rs"]
 mod runtime_261117;
+#[path = "portable_runtime_261120.rs"]
+mod runtime_261120;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -2291,9 +2293,21 @@ const CONSOLE_ASAR_PATCH_SENTINELS: &[&[u8]] = &[
 fn versioned_usb_patches(version: Option<&str>) -> &'static [(&'static [u8], &'static [u8], &'static str)] {
     if version.is_some_and(runtime_261117::supports) {
         runtime_261117::PATCHES
+    } else if use_structural_notify(version) {
+        runtime_261120::PATCHES
     } else {
         runtime_261111::PATCHES
     }
+}
+
+fn use_structural_notify(version: Option<&str>) -> bool {
+    version.is_some_and(|v| {
+        // Older releases retain their original adapters, including 26.1016.
+        let mut parts = v.split('.');
+        let generation = parts.next().and_then(|s| s.parse::<u32>().ok());
+        let train = parts.next().and_then(|s| s.parse::<u32>().ok());
+        generation.zip(train).is_some_and(|n| n >= (26, 1120))
+    })
 }
 
 fn startup_fixed_width_patches(
@@ -2365,6 +2379,7 @@ fn startup_asar_scan<'a>(
     usb: bool,
     chinese: bool,
     version: Option<&str>,
+    staging: bool,
 ) -> Result<AsarPatchScan<'a>, EngineError> {
     let mut patterns = vec![
         CODEX_ASAR_UPDATER_MARKER,
@@ -2383,6 +2398,15 @@ fn startup_asar_scan<'a>(
             .map(|&(call, _)| call),
     );
     patterns.extend(startup_fixed_width_patches(usb, version).map(|&(call, _, _)| call));
+    if usb && use_structural_notify(version) {
+        patterns.push(runtime_261120::NOTIFY_READY);
+        if staging { patterns.push(runtime_261120::NOTIFY_START); }
+    }
+    if usb && staging && version == Some("26.1120.50957") {
+        for &(original, applied, _) in runtime_261120::STAGED_FEATURE_PATCHES {
+            patterns.extend([original, applied]);
+        }
+    }
     if usb {
         // Only required patches use the replacement as evidence of compatibility.
         patterns.extend(
@@ -2949,9 +2973,16 @@ fn validate_required_usb_runtime_patches(
             &["iab-visibility-explicit-route-selection"],
         ),
     ];
-    let exact_layout = runtime_261117::supports(version);
+    let structural = use_structural_notify(Some(version));
+    let exact_layout = runtime_261117::supports(version) || structural;
     let versioned = versioned_usb_patches(Some(version));
     for (label, old_labels) in groups {
+        if structural && *label == "cua-notify-unwrap" {
+            if scan.offsets(runtime_261120::NOTIFY_READY).len() != 1 {
+                return Err(incompatible(label));
+            }
+            continue;
+        }
         let mut candidates: Vec<_> = legacy
             .iter()
             .filter(|(_, _, name)| !exact_layout && old_labels.contains(name))
@@ -3034,7 +3065,34 @@ pub(crate) fn prepare_portable_codex_launch(
         install_root,
         locale,
         usb_integrity_transaction,
+        false,
     )
+}
+
+fn prepare_staged_notify(scan: &mut AsarPatchScan<'_>) -> Result<bool, EngineError> {
+    use runtime_261120::{NOTIFY_READY, NOTIFY_START};
+    let (offset, already_applied) = match (scan.offsets(NOTIFY_START), scan.offsets(NOTIFY_READY)) {
+        ([], [offset]) => (*offset, true),
+        ([offset], []) => (*offset, false),
+        _ => return Err(EngineError::RuntimeCompatibility(
+            "cua-notify-unwrap: expected one USB notification handler in staged app.asar".into())),
+    };
+    let start = offset.saturating_sub(2048);
+    let mut file = fs::File::open(scan.path).map_err(|e| io_err("open USB notification handler", e))?;
+    file.seek(SeekFrom::Start(start)).map_err(|e| io_err("seek USB notification handler", e))?;
+    let mut bytes = Vec::new();
+    file.take(offset - start + 512).read_to_end(&mut bytes).map_err(|e| io_err("read USB notification handler", e))?;
+    let (context, body) = bytes.split_at_checked((offset - start) as usize)
+        .ok_or_else(|| io_err("read complete USB notification handler", io::ErrorKind::UnexpectedEof))?;
+    if already_applied {
+        if runtime_261120::is_applied_notify(body) { return Ok(false); }
+        return Err(EngineError::RuntimeCompatibility("cua-notify-unwrap: incomplete applied handler".into()));
+    }
+    let len = runtime_261120::notify_prefix_len(&String::from_utf8_lossy(context), &String::from_utf8_lossy(body))
+        .filter(|&len| len >= NOTIFY_READY.len())
+        .ok_or_else(|| EngineError::RuntimeCompatibility("cua-notify-unwrap: unrecognized notification handler or bindings".into()))?;
+    scan.patch(offset, &fixed_width_patch_bytes(&body[..len], NOTIFY_READY))?;
+    Ok(true)
 }
 
 fn ensure_portable_codex_startup_compatibility_with_runtime_root(
@@ -3042,6 +3100,7 @@ fn ensure_portable_codex_startup_compatibility_with_runtime_root(
     runtime_root: &Path,
     locale: Option<&str>,
     usb_integrity_transaction: bool,
+    staging: bool,
 ) -> Result<bool, EngineError> {
     let app_asar = install_root.join("resources/app.asar");
     let chinese = requests_chinese_codex_locale(locale);
@@ -3050,13 +3109,28 @@ fn ensure_portable_codex_startup_compatibility_with_runtime_root(
     });
     let mut scan = app_asar
         .is_file()
-        .then(|| startup_asar_scan(&app_asar, usb_integrity_transaction, chinese, version.as_deref()))
+        .then(|| startup_asar_scan(&app_asar, usb_integrity_transaction, chinese, version.as_deref(), staging))
         .transpose()?;
+    let mut patched = false;
+    if staging && use_structural_notify(version.as_deref()) {
+        if let Some(scan) = scan.as_mut() { patched = prepare_staged_notify(scan)?; }
+    }
+    if staging && version.as_deref() == Some("26.1120.50957") {
+        if let Some(scan) = scan.as_mut() {
+            for &(original, applied, label) in runtime_261120::STAGED_FEATURE_PATCHES {
+                match (scan.offsets(original), scan.offsets(applied)) {
+                    ([_], []) => patched |= patch_first_fixed_width_call(scan, original, applied, label)?,
+                    ([], [_]) => (),
+                    _ => return Err(EngineError::RuntimeCompatibility(format!("{label}: expected one staged match"))),
+                }
+            }
+        }
+    }
     if let Some(version) = &version {
         validate_required_usb_runtime_patches(install_root, scan.as_ref(), version, false)?;
     }
 
-    let mut patched = ensure_portable_codex_startup_compatibility_inner(
+    patched |= ensure_portable_codex_startup_compatibility_inner(
         install_root,
         runtime_root,
         usb_integrity_transaction,
@@ -4437,6 +4511,7 @@ fn prepare_portable_payload(
         runtime_root,
         None,
         usb_entry_shim.is_some(),
+        true,
     ) {
         // A USB install must not commit until its required runtime patches and
         // existing integrity update have completed. Retry can reuse the old
@@ -5933,7 +6008,7 @@ mod tests {
         let path = root.join("resources/app.asar");
         let mut scan = path
             .is_file()
-            .then(|| startup_asar_scan(&path, usb, false, None))
+            .then(|| startup_asar_scan(&path, usb, false, None, false))
             .transpose()?;
         ensure_portable_codex_startup_compatibility_inner(root, root, usb, None, scan.as_mut())
     }
@@ -5942,8 +6017,34 @@ mod tests {
         let path = root.join("resources/app.asar");
         let version =
             read_codex_app_version_from_install_root(root).unwrap_or_else(|| "unknown".into());
-        let scan = startup_asar_scan(&path, true, false, Some(&version))?;
+        let scan = startup_asar_scan(&path, true, false, Some(&version), false)?;
         validate_required_usb_runtime_patches(root, Some(&scan), &version, applied)
+    }
+
+    #[test]
+    fn staged_notify_requires_unique_structure_and_preserves_the_original_validator() {
+        use runtime_261120::{NOTIFY_READY, NOTIFY_START};
+        let root = temp_test_dir("staged-notify-structure");
+        let path = root.join("app.asar");
+        let rule = runtime_261117::PATCHES.iter().find(|rule| rule.2 == "cua-notify-unwrap").unwrap().0;
+        let function = std::str::from_utf8(rule).unwrap()
+            .replace("a$", "validateIds").replace("aB", "eventX").replace("aW", "fileX").replace("aL", "previousX");
+        let declarations = r#"let previousX="--previous-notify",eventX="turn-ended",fileX=/^codex-computer-use(?:-arm64)?\.exe$/i;"#;
+        let valid = format!("{declarations}{function}");
+        let scan = || AsarPatchScan::read(&path, vec![NOTIFY_READY, NOTIFY_START]).unwrap();
+        for input in [function.clone(), valid.repeat(2), valid.replace("JSON.parse", "other.parse"), String::new()] {
+            fs::write(&path, &input).unwrap();
+            assert!(prepare_staged_notify(&mut scan()).is_err());
+            assert_eq!(fs::read(&path).unwrap(), input.as_bytes());
+        }
+        fs::write(&path, &valid).unwrap();
+        assert!(prepare_staged_notify(&mut scan()).unwrap());
+        let changed = fs::read_to_string(&path).unwrap();
+        assert_eq!(valid.len(), changed.len());
+        assert!(changed.contains("validateIds(e)?e:null"));
+        assert!(!prepare_staged_notify(&mut scan()).unwrap());
+        assert_eq!(fs::read_to_string(&path).unwrap(), changed);
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
@@ -6220,11 +6321,11 @@ mod tests {
     fn actual_261111_member_index_matches_full_scan() {
         for var in ["USB_TEST_ORIGINAL_ASAR", "USB_TEST_APPLIED_ASAR"] {
             let path = PathBuf::from(std::env::var_os(var).unwrap());
-            let full = startup_asar_scan(&path, true, true, None).unwrap();
+            let full = startup_asar_scan(&path, true, true, None, false).unwrap();
             let ranges = startup_member_ranges(&path).unwrap();
             let bytes: u64 = ranges.iter().map(|r| r.end - r.start).sum();
             let start = Instant::now();
-            let scoped = startup_asar_scan(&path, true, true, Some("26.1111.21308")).unwrap();
+            let scoped = startup_asar_scan(&path, true, true, Some("26.1111.21308"), false).unwrap();
             assert_eq!(full.patterns, scoped.patterns);
             assert_eq!(full.offsets, scoped.offsets);
             println!(
@@ -7377,7 +7478,7 @@ mod tests {
                         bytes.push(b'\n');
                     }
                     fs::write(&asar, bytes).unwrap();
-                    let scan = startup_asar_scan(&asar, true, false, Some(version)).unwrap();
+                    let scan = startup_asar_scan(&asar, true, false, Some(version), false).unwrap();
                     let check = |post| validate_required_usb_runtime_patches(&root, Some(&scan), version, post);
                     if omit_notify {
                         assert!(check(false).unwrap_err().to_string().contains("cua-notify-unwrap"));
@@ -7486,7 +7587,7 @@ mod tests {
         original.extend_from_slice(CODEX_ASAR_CUA_NOTIFY_UNWRAP_CALL);
         original.extend_from_slice(b":suffix");
         fs::write(&path, &original).unwrap();
-        let mut scan = startup_asar_scan(&path, false, false, None).unwrap();
+        let mut scan = startup_asar_scan(&path, false, false, None, false).unwrap();
         assert_eq!(
             patch_all_fixed_width_calls(&mut scan, CODEX_ASAR_CUA_NOTIFY_UNWRAP_CALL,
                 CODEX_ASAR_CUA_NOTIFY_UNWRAP_REPLACEMENT, "cua-notify-test").unwrap(),

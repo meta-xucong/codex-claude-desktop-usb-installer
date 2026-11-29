@@ -23,6 +23,7 @@ services:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     volumes:
       - /srv/codex-update-relay/export:/srv/codex-update-relay/export:ro
+      - /srv/codex-update-relay/compatible:/srv/codex-update-relay/compatible:ro
       - /opt/codex-update-relay-edge/conf.d:/etc/nginx/conf.d:ro
       - /srv/codex-update-relay/tls:/etc/nginx/tls:ro
     logging:

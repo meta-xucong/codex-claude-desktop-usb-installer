@@ -230,6 +230,7 @@ pub struct UsbObservation {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignedUsbAuthorization {
+    lease_id: Option<uuid::Uuid>,
     pub bundle_root: PathBuf,
     pub codex_root: PathBuf,
     pub fingerprint: UsbFingerprint,
@@ -712,15 +713,15 @@ pub fn next_disconnect_state(
     now: u64,
     grace_ms: u64,
 ) -> DisconnectDecision {
-    if present {
+    let since = missing_since_ms.unwrap_or(now);
+    let deadline = since.saturating_add(grace_ms);
+    if present && (missing_since_ms.is_none() || now < deadline) {
         return DisconnectDecision {
             missing_since_ms: None,
             expired: false,
             countdown_seconds: None,
         };
     }
-    let since = missing_since_ms.unwrap_or(now);
-    let deadline = since.saturating_add(grace_ms);
     if now >= deadline {
         return DisconnectDecision {
             missing_since_ms: Some(since),
@@ -1383,6 +1384,7 @@ fn signed_codex_authorization(
     }
     let codex_root = usb_codex_root(&bundle);
     Ok(Some(SignedUsbAuthorization {
+        lease_id: Some(uuid::Uuid::parse_str(&lease.lease_id).map_err(|_| engine("当前 U 盘租约编号无效"))?),
         bundle_root: bundle.clone(),
         codex_root,
         fingerprint: fingerprint.clone(),
@@ -1545,6 +1547,7 @@ fn validate_signed_codex_reinstall_state(phase: &str) -> Result<ReinstallGateOut
     }
     let license_digest = license_digest(&bundle_root)?;
     Ok(ReinstallGateOutcome::Authorized(SignedUsbAuthorization {
+        lease_id: None,
         bundle_root: bundle_root.clone(),
         codex_root: usb_codex_root(&bundle_root),
         fingerprint: fingerprint.clone(),
@@ -1688,6 +1691,7 @@ pub fn verify_signed_codex_reinstall_transaction(
         fingerprint.anchor_sha256
     );
     Ok(SignedUsbAuthorization {
+        lease_id: None,
         bundle_root: bundle_root.clone(),
         codex_root: usb_codex_root(&bundle_root),
         fingerprint: fingerprint.clone(),
@@ -2790,10 +2794,11 @@ fn terminate_managed_processes_with_verified_codex(
         // USB Codex uses a different path below: its manifest-entry image
         // validation and termination share one process handle to avoid PID reuse.
         let pid_text = managed.pid.to_string();
-        let graceful = Command::new("taskkill")
-            .args(["/PID", &pid_text, "/T"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+        // The watchdog is itself a child of the manager.
+        let mut close = Command::new("taskkill");
+        close.args(["/PID", &pid_text]).creation_flags(CREATE_NO_WINDOW);
+        if managed.role != "manager" { close.arg("/T"); }
+        let graceful = close.output();
         if graceful.as_ref().is_err() || !graceful.as_ref().is_ok_and(|out| out.status.success()) {
             log::debug!(
                 "USB guard graceful close did not complete pid={} role={}",
@@ -2806,10 +2811,7 @@ fn terminate_managed_processes_with_verified_codex(
             terminated += 1;
             continue;
         }
-        match Command::new("taskkill")
-            .args(["/PID", &pid_text, "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
+        match close.arg("/F").output()
         {
             Ok(output) if output.status.success() => terminated += 1,
             Ok(output) => log::warn!(
@@ -4849,6 +4851,14 @@ pub(super) fn claude_session_lease(identity: &str) -> Result<Uuid, AppError> {
         .and_then(|lease| Uuid::parse_str(&lease.lease_id).ok()).ok_or_else(|| engine("Claude 当前 U 盘租约已结束。"))
 }
 
+#[cfg(windows)]
+impl SignedUsbAuthorization {
+    pub(super) fn codex_job(&self) -> Result<std::sync::Arc<std::os::windows::io::OwnedHandle>, AppError> {
+        super::claude_session::codex_job(self.lease_id.ok_or_else(|| engine("当前操作没有启动租约"))?)
+            .map_err(|e| engine(format!("无法为受管 Codex 建立进程组：{e}")))
+    }
+}
+
 pub fn stop_for_manager() {
     #[cfg(windows)]
     super::claude_session::release();
@@ -4987,12 +4997,30 @@ pub fn run_guard_cli() {
     let mut last_bundle = None::<String>;
     let mut verified_codex = Vec::new();
     let mut verified_lease_id = String::new();
-    while let Some(mut lease) = read_json::<UsbLease>(&lease_file) {
+    let mut last_readable_lease = None;
+    loop {
+        let mut lease = match read_json::<UsbLease>(&lease_file) {
+            Some(lease) => {
+                last_readable_lease = Some(lease.clone());
+                lease
+            }
+            None if matches!(lease_file.try_exists(), Ok(false))
+                && matches!(atomic_file::backup_path(&lease_file).try_exists(), Ok(false)) => break,
+            None => match &last_readable_lease {
+                Some(previous) => previous.clone(),
+                None => {
+                    std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+                    continue;
+                }
+            },
+        };
         if lease.schema_version != LEASE_SCHEMA_VERSION || lease.product != PRODUCT_ID {
             break;
         }
         if verified_lease_id != lease.lease_id {
             verified_codex.clear();
+            unverified_since_ms = None;
+            last_bundle = None;
             verified_lease_id.clone_from(&lease.lease_id);
         }
         let last_drive = normalize_drive_root(last_bundle.as_deref().unwrap_or(&lease.bundle_path));
@@ -5012,6 +5040,13 @@ pub fn run_guard_cli() {
             DISCONNECT_GRACE_MS,
         );
         unverified_since_ms = decision.missing_since_ms;
+        let checked = checked.and_then(|verified| {
+            if decision.expired {
+                Err(WatchdogFailure::Unverified(engine("原会话的 U 盘重新验证期限已到")))
+            } else {
+                Ok(verified)
+            }
+        });
         let (mut status, terminal) = match checked {
             Ok((observation, signed)) => {
                 // Keep the exact verified OS process object while the USB is
@@ -5035,14 +5070,7 @@ pub fn run_guard_cli() {
             }
             Err(failure) => {
                 let terminal_status = failure.terminal_status(decision.expired);
-                let mut status = base_status(
-                    terminal_status.unwrap_or("grace"),
-                    if terminal_status.is_some() {
-                        "not-running"
-                    } else {
-                        "running"
-                    },
-                );
+                let mut status = base_status(terminal_status.unwrap_or("grace"), "running");
                 match &failure {
                     WatchdogFailure::Rejected(_) => {
                         status.removable = true;
@@ -5077,6 +5105,8 @@ pub fn run_guard_cli() {
         status.managed_processes = lease.managed_processes.clone();
         let _ = write_json_atomic(&status_file, &status);
         if let Some(failure) = terminal {
+            // Once the grace period expires, finish revoking this lease even if
+            // the device reappears during asynchronous Windows job teardown.
             super::claude_session::stop_lease(&lease.lease_id);
             if !matches!(&failure, WatchdogFailure::Missing) {
                 let owner_pid = lease.owner_pid;
@@ -5084,7 +5114,25 @@ pub fn run_guard_cli() {
                     .retain(|process| process.pid != owner_pid && process.role != "manager");
             }
             let terminated = terminate_managed_processes_with_verified_codex(&lease, &verified_codex);
-            status.message = format!("{}（已结束 {terminated} 个受保护进程）", failure.reason());
+            loop {
+                use windows_sys::Win32::{Foundation::WAIT_OBJECT_0, System::Threading::WaitForSingleObject};
+                // A Codex already running before the job-based launcher can still be
+                // registered. Confirm its original handle, even after the drive is gone.
+                verified_codex.retain(|(entry, handle)| {
+                    if unsafe { WaitForSingleObject(handle.0, 0) } == WAIT_OBJECT_0 { return false; }
+                    !terminate_verified_usb_codex_process(handle, entry.pid)
+                });
+                if super::claude_session::stop_lease(&lease.lease_id) && verified_codex.is_empty() { break; }
+                status.message = format!("{}，正在确认受管 Codex 和 Claude 退出", failure.reason());
+                status.last_checked_at_ms = now_ms();
+                let _ = write_json_atomic(&status_file, &status);
+                std::thread::sleep(Duration::from_millis(POLL_INTERVAL_MS));
+                if let Some(next) = read_json::<UsbLease>(&lease_file) {
+                    if next.lease_id != lease.lease_id { return; }
+                }
+            }
+            status.watchdog = "not-running".into();
+            status.message = format!("{}；受管桌面进程组已退出（另处理 {terminated} 个已登记进程）", failure.reason());
             let _ = write_json_atomic(&status_file, &status);
             let _ = fs::remove_file(&lease_file);
             let _ = fs::remove_file(atomic_file::backup_path(&lease_file));
@@ -5837,6 +5885,7 @@ mod tests {
         let path = license_path(&root);
         fs::write(&path, &bytes).unwrap();
         let authorization = SignedUsbAuthorization {
+            lease_id: None,
             codex_root: root.join("apps").join("Codex"),
             bundle_root: root.clone(),
             fingerprint,
@@ -5951,6 +6000,7 @@ mod tests {
         );
         assert!(expired.expired);
         assert_eq!(expired.countdown_seconds, Some(0));
+        assert!(next_disconnect_state(grace.missing_since_ms, true, start + 60_000, DISCONNECT_GRACE_MS).expired);
         assert_eq!(
             next_disconnect_state(grace.missing_since_ms, true, start + 59_999, DISCONNECT_GRACE_MS)
                 .missing_since_ms,

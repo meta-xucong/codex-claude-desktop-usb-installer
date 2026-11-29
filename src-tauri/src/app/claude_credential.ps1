@@ -1,7 +1,7 @@
 # Claude Desktop credential helper. Its stdout is the vendor's private token channel.
 $ErrorActionPreference = 'Stop'
 try {
-    $stateDir = Join-Path $env:LOCALAPPDATA 'CodexAppManager\claude-desktop'
+    $stateDir = Join-Path ([Environment]::GetFolderPath('LocalApplicationData')) 'CodexAppManager\claude-desktop'
     $nativePath = Join-Path $stateDir 'Get-UsbClaudeCredential.exe'
     $nativeHost = (Get-Process -Id $PID).Path -ieq $nativePath
     if (!$nativeHost -and !$PSCommandPath) { exit 1 }

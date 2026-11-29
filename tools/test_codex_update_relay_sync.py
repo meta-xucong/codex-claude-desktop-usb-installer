@@ -1,6 +1,7 @@
 import hashlib
 import importlib.util
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -57,6 +58,24 @@ class RelayTests(unittest.TestCase):
         self.assertTrue(relay.identity_equal(first, first))
         self.assertFalse(relay.identity_equal(first, changed))
 
+    def test_candidate_record_binds_local_file_to_exact_release(self):
+        cfg = {"repository": "Wangnov/codex-app-mirror", "architecture": "x64"}
+        with tempfile.TemporaryDirectory() as temporary, mock.patch.object(relay, "github_json", return_value=self.release) as fetch:
+            path = Path(temporary) / "tested.msix"
+            path.write_bytes(self.msix_data)
+            candidate = relay.candidate_record(cfg, 99, path)
+            self.assertTrue(fetch.call_args.args[0].endswith("/releases/99"))
+            self.assertEqual(candidate["compatibilityLine"], relay.COMPATIBILITY_LINE)
+            self.assertEqual(candidate["assets"]["windows-msix"]["id"], 11)
+            path.write_bytes(b"else")
+            with self.assertRaises(relay.RelayError):
+                relay.candidate_record(cfg, 99, path)
+            fetch.return_value = candidate
+            self.assertEqual(relay.read_approved(cfg), candidate)
+            fetch.return_value = dict(candidate, compatibilityLine="other")
+            with self.assertRaises(relay.RelayError):
+                relay.read_approved(cfg)
+
     def test_duplicate_asset_name_and_missing_digest_fail_closed(self):
         with self.assertRaises(relay.RelayError):
             relay.release_assets(dict(self.release, assets=self.release["assets"] + [dict(self.msix)]))
@@ -64,6 +83,36 @@ class RelayTests(unittest.TestCase):
         incomplete.pop("digest")
         with self.assertRaises(relay.RelayError):
             relay.release_assets(dict(self.release, assets=[self.msix, incomplete, self.sums]))
+
+    def test_sync_uses_approved_id_and_recovers_retained_release_without_download(self):
+        identity = relay.identity_from(self.release, self.msix, self.manifest, self.sums)
+        repo = "Wangnov/codex-app-mirror"
+        approval = dict(identity, identity=identity, protocol=2, compatibilityLine=relay.COMPATIBILITY_LINE,
+                        repository=repo, architecture="x64")
+        with tempfile.TemporaryDirectory() as temporary:
+            cfg = relay.validate_config({"root": temporary, "repository": repo, "retry_attempts": 1})
+            keep = Path(temporary) / "export" / "releases" / "99"
+            keep.mkdir(parents=True)
+            relay.write_json_atomic(keep / "latest.json", approval)
+            for asset, content in [(self.msix, self.msix_data), (self.manifest, self.manifest_data), (self.sums, self.sums_data)]:
+                (keep / asset["name"]).write_bytes(content)
+            with (mock.patch.object(relay, "acquire_lock"), mock.patch.object(relay, "read_approved", return_value=approval),
+                  mock.patch.object(relay, "github_json", return_value=self.release) as fetch,
+                  mock.patch.object(relay, "download_asset") as download, mock.patch.object(relay, "switch_current") as switch):
+                relay.sync(cfg, False)
+                self.assertTrue(fetch.call_args.args[0].endswith("/releases/99"))
+                self.assertEqual(Path(switch.call_args.args[1]), Path("releases/99"))
+                download.assert_not_called()
+                switch.reset_mock()
+                with mock.patch.object(relay, "read_approved", side_effect=[approval, {}]):
+                    with self.assertRaisesRegex(relay.RelayError, "changed during"):
+                        relay.sync(cfg, False)
+                switch.assert_not_called()
+                fetch.return_value = dict(self.release, assets=[dict(self.msix, id=999), self.manifest, self.sums])
+                with self.assertRaises(relay.RelayError):
+                    relay.sync(cfg, False)
+                switch.assert_not_called()
+                download.assert_not_called()
 
     def test_manifest_binds_selected_msix(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -90,6 +139,34 @@ class RelayTests(unittest.TestCase):
             with self.assertRaises(relay.RelayError):
                 relay.recover_publish(root, state / "publish-journal.json")
 
+    def test_prune_after_rollback_keeps_last_active_not_highest_id(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            releases = Path(temporary)
+            for name, activated in [("10", 200), ("20", 100), ("30", 300)]:
+                folder = releases / name
+                folder.mkdir()
+                os.utime(folder, (activated, activated))
+            relay.prune_published_releases(releases, "30", 2)
+            self.assertEqual(sorted(p.name for p in releases.iterdir()), ["10", "30"])
+
+    def test_recovery_after_stage_rename_before_journal_write(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            releases = root / "export" / "releases"
+            tx = "a" * 32
+            incoming = releases / f".incoming-99-{tx}"
+            incoming.mkdir(parents=True)
+            (incoming / "latest.json").write_text("{}")
+            journal = root / "state" / "publish-journal.json"
+            relay.write_json_atomic(journal, {"schema": 1, "transactionId": tx, "phase": "staged",
+                "stage": str(root / "work" / "release-99"), "incoming": str(incoming),
+                "final": str(releases / "99"), "retired": str(releases / f".retired-99-{tx}")})
+            with mock.patch.object(relay, "switch_current") as switch:
+                relay.recover_publish(root, journal)
+                self.assertEqual(Path(switch.call_args.args[1]), Path("releases/99"))
+            self.assertTrue((releases / "99" / "latest.json").is_file())
+            self.assertFalse(journal.exists())
+
     def test_publish_revised_same_release_and_recovery(self):
         with tempfile.TemporaryDirectory() as temporary:
             root, export, releases = Path(temporary), Path(temporary) / "export", Path(temporary) / "export" / "releases"
@@ -111,7 +188,10 @@ class RelayTests(unittest.TestCase):
             cfg = {"root": root, "repository": "Wangnov/codex-app-mirror", "architecture": "x64", "max_published_releases": 2}
             digests = {key: value["sha256"] for key, value in new_identity["assets"].items()}
             with mock.patch.object(relay, "switch_current", fake_switch):
-                relay.publish(self.release, cfg, new_assets, stage, digests)
+                approval = dict(new_identity, identity=new_identity, protocol=2, compatibilityLine=relay.COMPATIBILITY_LINE,
+                                repository=cfg["repository"], architecture=cfg["architecture"])
+                relay.publish(self.release, cfg, new_assets, stage, digests, approval)
+            self.assertEqual(json.loads((releases / "99" / "latest.json").read_text()), approval)
             self.assertEqual(pointer.read_text().replace("\\", "/"), "releases/99")
             self.assertEqual(json.loads((releases / "99" / "latest.json").read_text())["identity"]["assets"]["windows-msix"]["id"], 14)
             self.assertFalse((root / "state" / "publish-journal.json").exists())

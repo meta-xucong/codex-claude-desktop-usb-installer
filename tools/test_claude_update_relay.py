@@ -30,10 +30,11 @@ class PairedReleaseTest(unittest.TestCase):
                 (folder/"code.zst").write_bytes(code)
                 return dict(desktop=version, code="2.1.328", archive=archive)
             with patch.object(sync.relay, "DEFAULT_CONFIG", config), \
-                 patch.object(sync, "official_squirrel", return_value=("fixture",digest)), \
+                 patch.object(sync, "official_squirrel", return_value=("https://downloads.claude.ai/releases/win32/x64/6.28899.2/Claude-"+"1"*40+".exe",digest)), \
                  patch.object(sync.urllib.request, "urlopen", side_effect=download), \
                  patch.object(sync, "squirrel_code", return_value=("2.1.328",archive,len(code))) as pairing:
                 previous = sync.publish_squirrel(export, release("6.28899.2.0"))
+                self.assertEqual(previous["desktopFile"], "Claude-"+"1"*40+".exe")
                 with self.assertRaisesRegex(ValueError, "cannot change its Code runtime"):
                     sync.publish_squirrel(export, dict(previous, code="2.1.999"))
                 receipt = export/"squirrel-gemini-verified.json"
