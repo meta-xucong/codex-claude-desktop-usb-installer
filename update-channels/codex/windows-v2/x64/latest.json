@@ -1,0 +1,60 @@
+{
+  "releaseId": 457361894,
+  "tag": "codex-app-26.1120.50957",
+  "publishedAt": "2026-11-24T21:34:50Z",
+  "assets": {
+    "windows-msix": {
+      "id": 789319131,
+      "path": "OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0.Msix",
+      "size": 770050306,
+      "githubDigest": "sha256:70a09c02a0dab1411fff42a6d9ec8ae8a6ef1c03686c0c8fdcfdbf0fc90dbbdc",
+      "sha256": "70a09c02a0dab1411fff42a6d9ec8ae8a6ef1c03686c0c8fdcfdbf0fc90dbbdc"
+    },
+    "release-manifest": {
+      "id": 789715541,
+      "path": "release-manifest.json",
+      "size": 19980,
+      "githubDigest": "sha256:6ba08221809e82b8258f19650db65e49ec4cd9936dac61c96a733085659df59d",
+      "sha256": "6ba08221809e82b8258f19650db65e49ec4cd9936dac61c96a733085659df59d"
+    },
+    "checksums": {
+      "id": 789667437,
+      "path": "SHA256SUMS-windows.txt",
+      "size": 238,
+      "githubDigest": "sha256:9833436c2d695a025063a3def228f441484d1f121cb78f48700be707c049478e",
+      "sha256": "9833436c2d695a025063a3def228f441484d1f121cb78f48700be707c049478e"
+    }
+  },
+  "identity": {
+    "releaseId": 457361894,
+    "tag": "codex-app-26.1120.50957",
+    "publishedAt": "2026-11-24T21:34:50Z",
+    "assets": {
+      "windows-msix": {
+        "id": 789319131,
+        "path": "OpenAI.Codex_26.1120.6357.0_x64__2p2nqsd0c76g0.Msix",
+        "size": 770050306,
+        "githubDigest": "sha256:70a09c02a0dab1411fff42a6d9ec8ae8a6ef1c03686c0c8fdcfdbf0fc90dbbdc",
+        "sha256": "70a09c02a0dab1411fff42a6d9ec8ae8a6ef1c03686c0c8fdcfdbf0fc90dbbdc"
+      },
+      "release-manifest": {
+        "id": 789715541,
+        "path": "release-manifest.json",
+        "size": 19980,
+        "githubDigest": "sha256:6ba08221809e82b8258f19650db65e49ec4cd9936dac61c96a733085659df59d",
+        "sha256": "6ba08221809e82b8258f19650db65e49ec4cd9936dac61c96a733085659df59d"
+      },
+      "checksums": {
+        "id": 789667437,
+        "path": "SHA256SUMS-windows.txt",
+        "size": 238,
+        "githubDigest": "sha256:9833436c2d695a025063a3def228f441484d1f121cb78f48700be707c049478e",
+        "sha256": "9833436c2d695a025063a3def228f441484d1f121cb78f48700be707c049478e"
+      }
+    }
+  },
+  "protocol": 2,
+  "compatibilityLine": "windows-v2",
+  "repository": "Wangnov/codex-app-mirror",
+  "architecture": "x64"
+}
