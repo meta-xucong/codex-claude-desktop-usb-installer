@@ -259,7 +259,10 @@ fn managed_window_fixture() -> (InstalledWindowsCodex, LaunchOptions) {
     assert!(status.success());
     let app = InstalledWindowsCodex {
         app_version_unavailable: false,
-        path: root.to_str().unwrap().into(),
+        // Use the original spelling of this validated smoke root. CreateProcessW
+        // preserves canonicalize's verbatim prefix, which .NET Framework rejects
+        // while resolving AppDomain.BaseDirectory in LaunchWindow.cs.
+        path: std::env::var("CAM_PACKAGED_SMOKE_DATA_DIR").unwrap(),
         source: "portable".into(),
         version: "fixture".into(),
         arch: None,
