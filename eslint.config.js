@@ -102,6 +102,12 @@ export default tseslint.config(
     rules: { "@typescript-eslint/triple-slash-reference": "off" },
   },
   {
+    // The Windows runtime fixtures use the Node CommonJS test runner.
+    files: ["tools/test-usb-runtime-261111.cjs"],
+    languageOptions: { sourceType: "commonjs", globals: { ...globals.node } },
+    rules: { "@typescript-eslint/no-require-imports": "off" },
+  },
+  {
     // Relay contract tests execute under Node and are intentionally kept next
     // to the deployment fixtures rather than under the renderer source tree.
     files: ["tools/skill-hub-relay-sync.test.mjs"],

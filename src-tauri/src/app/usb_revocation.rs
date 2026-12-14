@@ -978,9 +978,6 @@ fn check_startup_with_url_timeout(
 }
 
 fn service_url_is_allowed(url: &url::Url) -> bool {
-    if url.scheme() == "https" {
-        return true;
-    }
     #[cfg(test)]
     if url.scheme() == "http" {
         return url.host_str().is_some_and(|host| {
@@ -990,7 +987,7 @@ fn service_url_is_allowed(url: &url::Url) -> bool {
                     .is_ok_and(|address| address.is_loopback())
         });
     }
-    false
+    url.scheme() == "https"
 }
 
 #[allow(clippy::too_many_arguments)]

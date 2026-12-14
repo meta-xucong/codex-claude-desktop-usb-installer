@@ -1010,7 +1010,7 @@ where
         let Some(enclosed) = entry.enclosed_name() else {
             return Err(AppError::Engine(format!(
                 "ZIP 包含不安全路径：{}",
-                entry.name()
+                String::from_utf8_lossy(entry.name_raw())
             )));
         };
         let declared_size = entry.size();
@@ -1020,7 +1020,7 @@ where
         if declared_size > remaining {
             return Err(AppError::Engine(format!(
                 "ZIP 声明解压后大小超出允许范围：{}",
-                entry.name()
+                String::from_utf8_lossy(entry.name_raw())
             )));
         }
 
@@ -1028,7 +1028,7 @@ where
             if declared_size == 0 || declared_size > MAX_ZIP_SYMLINK_TARGET_BYTES {
                 return Err(AppError::Engine(format!(
                     "ZIP 包含无效符号链接：{}",
-                    entry.name()
+                    String::from_utf8_lossy(entry.name_raw())
                 )));
             }
             let mut target = Vec::new();
@@ -1040,11 +1040,11 @@ where
             if actual == 0 || actual > MAX_ZIP_SYMLINK_TARGET_BYTES {
                 return Err(AppError::Engine(format!(
                     "ZIP 符号链接实际展开大小超出允许范围：{}",
-                    entry.name()
+                    String::from_utf8_lossy(entry.name_raw())
                 )));
             }
             let target = String::from_utf8(target).map_err(|_| {
-                AppError::Engine(format!("ZIP 符号链接目标不是 UTF-8：{}", entry.name()))
+                AppError::Engine(format!("ZIP 符号链接目标不是 UTF-8：{}", String::from_utf8_lossy(entry.name_raw())))
             })?;
             validate_zip_symlink_target(&enclosed, &target)?;
             actual
@@ -1058,13 +1058,13 @@ where
         if actual_size > remaining {
             return Err(AppError::Engine(format!(
                 "ZIP 实际解压后大小超出允许范围：{}",
-                entry.name()
+                String::from_utf8_lossy(entry.name_raw())
             )));
         }
         if actual_size != declared_size {
             return Err(AppError::Engine(format!(
                 "ZIP 条目声明大小与实际展开大小不一致：{}（{} != {}），拒绝安装",
-                entry.name(),
+                String::from_utf8_lossy(entry.name_raw()),
                 declared_size,
                 actual_size
             )));

@@ -108,86 +108,6 @@ fn render_block(newline: &str) -> String {
     format!("{MARKER_BEGIN}{newline}{newline}{body}{newline}{newline}{MARKER_END}")
 }
 
-#[cfg(test)]
-mod runtime_guidance_tests {
-    use super::*;
-
-    #[test]
-    fn upgrade_preserves_user_text_and_replaces_only_owned_block() {
-        let old =
-            format!("user before\r\n{MARKER_BEGIN}\r\nold hint\r\n{MARKER_END}\r\nuser after\r\n");
-        let block = render_block("\r\n");
-        let next = merge_owned_block(&old, &block, "\r\n").unwrap().unwrap();
-        assert_eq!(next, format!("user before\r\n{block}\r\nuser after\r\n"));
-        assert!(next.contains(&HINT_BODY.replace('\n', "\r\n")));
-        assert!(merge_owned_block(&next, &block, "\r\n").unwrap().is_none());
-    }
-
-    #[test]
-    fn append_preserves_bom_and_unowned_instructions() {
-        let original = "\u{feff}# My instructions\nKeep my workflow.";
-        let block = render_block("\n");
-        let next = merge_owned_block(original, &block, "\n").unwrap().unwrap();
-        assert_eq!(next, format!("{original}\n\n{block}\n"));
-    }
-
-    #[test]
-    fn incomplete_or_duplicate_markers_do_not_produce_a_replacement() {
-        let block = render_block("\n");
-        for original in [MARKER_BEGIN.to_string(), format!("{block}\n{block}")] {
-            assert!(merge_owned_block(&original, &block, "\n").is_err());
-        }
-    }
-
-    #[test]
-    fn installation_is_idempotent_and_leaves_override_and_config_untouched() {
-        let root = std::env::temp_dir().join(format!(
-            "usb-guidance-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let user_prefix = "# User instructions\r\nKeep my workflow.\r\n";
-        fs::write(
-            root.join("AGENTS.md"),
-            format!("{user_prefix}{MARKER_BEGIN}\r\nold owned hint\r\n{MARKER_END}\r\n"),
-        )
-        .unwrap();
-        fs::write(root.join("AGENTS.override.md"), b"User override wins.\r\n").unwrap();
-        fs::write(root.join("config.toml"), b"model = \"fixture\"\n").unwrap();
-        assert!(ensure_hint_at(&root).unwrap());
-        assert_eq!(
-            fs::read_to_string(root.join("AGENTS.md")).unwrap(),
-            format!("{user_prefix}{}\r\n", render_block("\r\n"))
-        );
-        assert!(!ensure_hint_at(&root).unwrap());
-        assert_eq!(
-            fs::read(root.join("AGENTS.override.md")).unwrap(),
-            b"User override wins.\r\n"
-        );
-        assert_eq!(
-            fs::read(root.join("config.toml")).unwrap(),
-            b"model = \"fixture\"\n"
-        );
-    }
-
-    #[test]
-    fn concurrent_user_edit_is_preserved() {
-        let root = std::env::temp_dir().join(format!(
-            "usb-guidance-race-{}-{}",
-            std::process::id(),
-            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir_all(&root).unwrap();
-        let path = root.join("AGENTS.md");
-        fs::write(&path, b"new user edit").unwrap();
-        let error =
-            write_replace_if_unchanged(&path, Some(b"old user edit"), b"replacement").unwrap_err();
-        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
-        assert_eq!(fs::read(path).unwrap(), b"new user edit");
-    }
-}
-
 fn merge_owned_block(existing: &str, block: &str, newline: &str) -> io::Result<Option<String>> {
     let begins = existing
         .match_indices(MARKER_BEGIN)
@@ -306,4 +226,84 @@ fn temp_path(path: &Path) -> io::Result<PathBuf> {
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
     Ok(parent.join(name))
+}
+
+#[cfg(test)]
+mod runtime_guidance_tests {
+    use super::*;
+
+    #[test]
+    fn upgrade_preserves_user_text_and_replaces_only_owned_block() {
+        let old =
+            format!("user before\r\n{MARKER_BEGIN}\r\nold hint\r\n{MARKER_END}\r\nuser after\r\n");
+        let block = render_block("\r\n");
+        let next = merge_owned_block(&old, &block, "\r\n").unwrap().unwrap();
+        assert_eq!(next, format!("user before\r\n{block}\r\nuser after\r\n"));
+        assert!(next.contains(&HINT_BODY.replace('\n', "\r\n")));
+        assert!(merge_owned_block(&next, &block, "\r\n").unwrap().is_none());
+    }
+
+    #[test]
+    fn append_preserves_bom_and_unowned_instructions() {
+        let original = "\u{feff}# My instructions\nKeep my workflow.";
+        let block = render_block("\n");
+        let next = merge_owned_block(original, &block, "\n").unwrap().unwrap();
+        assert_eq!(next, format!("{original}\n\n{block}\n"));
+    }
+
+    #[test]
+    fn incomplete_or_duplicate_markers_do_not_produce_a_replacement() {
+        let block = render_block("\n");
+        for original in [MARKER_BEGIN.to_string(), format!("{block}\n{block}")] {
+            assert!(merge_owned_block(&original, &block, "\n").is_err());
+        }
+    }
+
+    #[test]
+    fn installation_is_idempotent_and_leaves_override_and_config_untouched() {
+        let root = std::env::temp_dir().join(format!(
+            "usb-guidance-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let user_prefix = "# User instructions\r\nKeep my workflow.\r\n";
+        fs::write(
+            root.join("AGENTS.md"),
+            format!("{user_prefix}{MARKER_BEGIN}\r\nold owned hint\r\n{MARKER_END}\r\n"),
+        )
+        .unwrap();
+        fs::write(root.join("AGENTS.override.md"), b"User override wins.\r\n").unwrap();
+        fs::write(root.join("config.toml"), b"model = \"fixture\"\n").unwrap();
+        assert!(ensure_hint_at(&root).unwrap());
+        assert_eq!(
+            fs::read_to_string(root.join("AGENTS.md")).unwrap(),
+            format!("{user_prefix}{}\r\n", render_block("\r\n"))
+        );
+        assert!(!ensure_hint_at(&root).unwrap());
+        assert_eq!(
+            fs::read(root.join("AGENTS.override.md")).unwrap(),
+            b"User override wins.\r\n"
+        );
+        assert_eq!(
+            fs::read(root.join("config.toml")).unwrap(),
+            b"model = \"fixture\"\n"
+        );
+    }
+
+    #[test]
+    fn concurrent_user_edit_is_preserved() {
+        let root = std::env::temp_dir().join(format!(
+            "usb-guidance-race-{}-{}",
+            std::process::id(),
+            TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let path = root.join("AGENTS.md");
+        fs::write(&path, b"new user edit").unwrap();
+        let error =
+            write_replace_if_unchanged(&path, Some(b"old user edit"), b"replacement").unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        assert_eq!(fs::read(path).unwrap(), b"new user edit");
+    }
 }

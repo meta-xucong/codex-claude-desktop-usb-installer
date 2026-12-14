@@ -1684,6 +1684,7 @@ fn ensure_managed_config_unchanged(config: &Path, snapshot: &[u8]) -> Result<(),
     Ok(())
 }
 
+#[cfg(test)]
 fn preflight_managed_catalog_at_home<V>(home: &Path, validate_catalog: V) -> Result<bool, AppError>
 where
     V: Fn(&[u8]) -> Result<(), AppError>,
@@ -1983,7 +1984,7 @@ fn prepare_model_add(
         *PREPARED_NATIVE_CATALOG
             .lock()
             .unwrap_or_else(|error| error.into_inner()) = Some((source, seed));
-        return Ok(action_report("ready", ids, "Codex 默认模型目录已准备"));
+        Ok(action_report("ready", ids, "Codex 默认模型目录已准备"))
     }
     #[cfg(not(windows))]
     {

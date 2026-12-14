@@ -486,7 +486,7 @@ pub(crate) fn current_user_environment_settings(names: &[&str]) -> Result<Vec<(S
     }
     let key = Key(raw_key);
     let mut settings = Vec::new();
-    for name in names.iter().copied() {
+    for &name in names {
         let value_name: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
         let mut value_type = 0;
         let mut byte_len = 0;

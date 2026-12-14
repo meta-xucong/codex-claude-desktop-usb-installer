@@ -876,7 +876,12 @@ fn emit_op_download_progress(
     source: String,
 ) {
     emit_op_download_progress_with_activity(
-        app, operations, token, channel, downloaded, total, source, None,
+        app,
+        operations,
+        token,
+        channel,
+        OperationProgress { downloaded, total, source },
+        None,
     );
 }
 
@@ -885,17 +890,11 @@ fn emit_op_download_progress_with_activity(
     operations: &OperationManager,
     token: &OperationToken,
     channel: &str,
-    downloaded: u64,
-    total: u64,
-    source: String,
+    progress: OperationProgress,
     activity: Option<String>,
 ) {
-    let progress = OperationProgress {
-        downloaded,
-        total,
-        source: source.clone(),
-    };
-    let _ = operations.set_progress(token, progress);
+    let _ = operations.set_progress(token, progress.clone());
+    let OperationProgress { downloaded, total, source } = progress;
     // Bytes in flight normally mean Downloading, but portable extraction also
     // uses this event channel while the operation is already Applying.  Do
     // not regress the durable phase or the UI will lose its install wording
@@ -4046,9 +4045,11 @@ pub async fn win_perform_update(
                     &progress_ops,
                     token,
                     "win://download-progress",
-                    p.downloaded,
-                    p.total,
-                    p.source,
+                    OperationProgress {
+                        downloaded: p.downloaded,
+                        total: p.total,
+                        source: p.source,
+                    },
                     p.activity,
                 );
             } else {
@@ -4296,9 +4297,11 @@ pub async fn win_install_historical_release(
                     &progress_ops,
                     token,
                     "win://download-progress",
-                    p.downloaded,
-                    p.total,
-                    p.source,
+                    OperationProgress {
+                        downloaded: p.downloaded,
+                        total: p.total,
+                        source: p.source,
+                    },
                     p.activity,
                 );
             }

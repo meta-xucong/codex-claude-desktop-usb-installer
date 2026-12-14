@@ -2431,18 +2431,6 @@ fn startup_asar_scan<'a>(
     AsarPatchScan::read_ranges(path, patterns, ranges)
 }
 
-fn replace_once_in_member(member: &mut Vec<u8>, call: &[u8], replacement: &[u8]) -> bool {
-    let Some(offset) = memchr::memmem::find(member, call) else {
-        return false;
-    };
-    if memchr::memmem::find(&member[offset + call.len()..], call).is_some() {
-        return false;
-    }
-    member.splice(offset..offset + call.len(), replacement.iter().copied());
-    true
-}
-
-
 fn fixed_width_patch_bytes(call: &[u8], replacement_prefix: &[u8]) -> Vec<u8> {
     let mut replacement = vec![b' '; call.len()];
     replacement[..replacement_prefix.len()].copy_from_slice(replacement_prefix);
@@ -6160,35 +6148,6 @@ mod tests {
             }
         }))
         .unwrap();
-        let padded_json_len = (json.len() + 3) & !3;
-        let header_size = 8 + padded_json_len;
-        let mut archive = Vec::with_capacity(8 + header_size + member.len());
-        archive.extend_from_slice(&4u32.to_le_bytes());
-        archive.extend_from_slice(&(header_size as u32).to_le_bytes());
-        archive.extend_from_slice(&((header_size - 4) as u32).to_le_bytes());
-        archive.extend_from_slice(&(json.len() as u32).to_le_bytes());
-        archive.extend_from_slice(&json);
-        archive.resize(16 + padded_json_len, 0);
-        archive.extend_from_slice(member);
-        archive
-    }
-
-    fn fake_asar_archive_with_named_member(member_path: &str, member: &[u8]) -> Vec<u8> {
-        let block_size = member.len().max(1);
-        let mut entry = serde_json::json!({
-            "size": member.len(),
-            "offset": "0",
-            "integrity": {
-                "algorithm": "SHA256",
-                "hash": sha256_hex(member),
-                "blockSize": block_size,
-                "blocks": member.chunks(block_size).map(sha256_hex).collect::<Vec<_>>(),
-            }
-        });
-        for part in member_path.split('/').rev() {
-            entry = serde_json::json!({ "files": { (part): entry } });
-        }
-        let json = serde_json::to_vec(&entry).unwrap();
         let padded_json_len = (json.len() + 3) & !3;
         let header_size = 8 + padded_json_len;
         let mut archive = Vec::with_capacity(8 + header_size + member.len());

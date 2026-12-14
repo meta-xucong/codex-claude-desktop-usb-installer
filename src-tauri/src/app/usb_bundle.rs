@@ -524,6 +524,7 @@ fn verify_sums(
     verify_sums_from_text(root, payload_relative, allow_missing_targets, &text, None)
 }
 
+#[cfg(test)]
 fn verify_sums_from_text(
     root: &Path,
     payload_relative: &str,

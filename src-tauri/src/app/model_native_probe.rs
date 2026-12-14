@@ -138,9 +138,11 @@ pub(crate) fn probe(input: NativeProbeInput) -> Result<NativeProbeResult, Native
     }
 }
 
-/// Read the unmodified model list compiled into the bundled Codex runtime.
-/// This is used only when the manager creates its first overlay, so adding a
-/// gateway model does not hide the client's existing native models.
+#[cfg(windows)]
+fn log_request_id(request_id: &str) -> &str {
+    if safe_identifier(request_id) { request_id } else { "invalid" }
+}
+
 #[cfg(windows)]
 fn log_native_add_failure(
     request_id: &str,
@@ -150,9 +152,7 @@ fn log_native_add_failure(
 ) {
     log::warn!(
         "native model catalog failure request_id={} stage={} code={} elapsed_ms={}",
-        safe_identifier(request_id)
-            .then_some(request_id)
-            .unwrap_or("invalid"),
+        log_request_id(request_id),
         stage,
         error.code(),
         started.elapsed().as_millis()
@@ -169,6 +169,9 @@ fn native_process_failure_stage(error: NativeProbeError) -> &'static str {
     }
 }
 
+/// Read the unmodified model list compiled into the bundled Codex runtime.
+/// This is used only when the manager creates its first overlay, so adding a
+/// gateway model does not hide the client's existing native models.
 #[cfg(windows)]
 pub(crate) fn native_default_catalog(
     request_id: &str,
@@ -176,13 +179,11 @@ pub(crate) fn native_default_catalog(
     deadline: std::time::Instant,
 ) -> Result<Value, NativeProbeError> {
     let started = Instant::now();
-    check_limits(cancelled, deadline).map_err(|error| {
+    check_limits(cancelled, deadline).inspect_err(|&error| {
         log_native_add_failure(request_id, "native-default-deadline", error, started);
-        error
     })?;
-    let mut area = TemporaryArea::create(cancelled, deadline).map_err(|error| {
+    let mut area = TemporaryArea::create(cancelled, deadline).inspect_err(|&error| {
         log_native_add_failure(request_id, "native-default-temp-area", error, started);
-        error
     })?;
     let executable = verified_catalog_runtime(request_id, &area, cancelled, deadline, started)?;
     let result = win_process::capture(
@@ -193,37 +194,33 @@ pub(crate) fn native_default_catalog(
         cancelled,
         deadline,
     )
-    .map_err(|error| {
+    .inspect_err(|&error| {
         log_native_add_failure(
             request_id,
             native_process_failure_stage(error),
             error,
             started,
         );
-        error
     })?;
     if !result.status.success() {
         log::warn!(
             "native model catalog failure request_id={} stage=native-default-process-exit code=native-catalog-unsupported exit_code={:?} stdout_bytes={} elapsed_ms={}",
-            safe_identifier(request_id)
-                .then_some(request_id)
-                .unwrap_or("invalid"),
+            log_request_id(request_id),
             result.status.code(),
             result.stdout.len(),
             started.elapsed().as_millis()
         );
         return Err(NativeProbeError::CatalogUnsupported);
     }
-    let models = native_models_from_debug_output(&result.stdout).map_err(|error| {
+    let models = native_models_from_debug_output(&result.stdout).inspect_err(|&error| {
         log::warn!(
             "native model catalog failure request_id={} stage=native-default-json-parse code={} exit_code={:?} stdout_bytes={} elapsed_ms={}",
-            safe_identifier(request_id).then_some(request_id).unwrap_or("invalid"),
+            log_request_id(request_id),
             error.code(),
             result.status.code(),
             result.stdout.len(),
             started.elapsed().as_millis()
         );
-        error
     })?;
     let catalog = json!({
         "schema_version": 1,
@@ -246,9 +243,7 @@ pub(crate) fn native_default_catalog(
         let error = NativeProbeError::OutputLimit;
         log::warn!(
             "native model catalog failure request_id={} stage=native-default-catalog-size code={} catalog_bytes={} elapsed_ms={}",
-            safe_identifier(request_id)
-                .then_some(request_id)
-                .unwrap_or("invalid"),
+            log_request_id(request_id),
             error.code(),
             bytes.len(),
             started.elapsed().as_millis()
@@ -258,7 +253,7 @@ pub(crate) fn native_default_catalog(
     match area.cleanup_after_catalog_capture() {
         Ok(true) => log::warn!(
             "native model catalog captured request_id={} stage=native-default-cleanup code=native-cleanup-pending elapsed_ms={}",
-            safe_identifier(request_id).then_some(request_id).unwrap_or("invalid"),
+            log_request_id(request_id),
             started.elapsed().as_millis()
         ),
         Ok(false) => {}
@@ -2043,99 +2038,6 @@ fn run_catalog_gate(
     Ok(())
 }
 
-/// Validate a candidate against the bundled Codex parser before an explicit
-/// model Add/setup commit. Startup uses bounded local validation instead of
-/// spawning a second Codex process on every launch.
-#[cfg(windows)]
-pub(crate) fn validate_final_catalog(
-    request_id: &str,
-    catalog: &[u8],
-    cancelled: &AtomicBool,
-    deadline: std::time::Instant,
-) -> Result<(), NativeProbeError> {
-    let started = Instant::now();
-    check_limits(cancelled, deadline).map_err(|error| {
-        log_native_add_failure(request_id, "native-final-deadline", error, started);
-        error
-    })?;
-    if !within_catalog_limit(catalog.len()) {
-        let error = NativeProbeError::OutputLimit;
-        log_native_add_failure(request_id, "native-final-input-size", error, started);
-        return Err(error);
-    }
-    let value: Value = serde_json::from_slice(catalog).map_err(|_| {
-        let error = NativeProbeError::CatalogUnsupported;
-        log_native_add_failure(request_id, "native-final-input-parse", error, started);
-        error
-    })?;
-    let entries = value
-        .get("models")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            let error = NativeProbeError::CatalogUnsupported;
-            log_native_add_failure(request_id, "native-final-input-shape", error, started);
-            error
-        })?;
-    if entries.is_empty() || entries.len() > 512 {
-        let error = NativeProbeError::CatalogUnsupported;
-        log_native_add_failure(request_id, "native-final-input-count", error, started);
-        return Err(error);
-    }
-    let mut area = TemporaryArea::create(cancelled, deadline).map_err(|error| {
-        log_native_add_failure(request_id, "native-final-temp-area", error, started);
-        error
-    })?;
-    let path = area.home.join("catalog.json");
-    write_owned_file(&path, catalog).map_err(|error| {
-        log_native_add_failure(request_id, "native-final-stage-catalog", error, started);
-        error
-    })?;
-    let config_path = TemporaryArea::text(&path).map_err(|error| {
-        log_native_add_failure(request_id, "native-final-config-path", error, started);
-        error
-    })?;
-    let config = format!("model_catalog_json = \"{}\"\n", toml_string(&config_path));
-    write_owned_file(&area.home.join("config.toml"), config.as_bytes()).map_err(|error| {
-        log_native_add_failure(request_id, "native-final-stage-config", error, started);
-        error
-    })?;
-    let executable = verified_catalog_runtime(request_id, &area, cancelled, deadline, started)?;
-    let parsed = win_process::capture(
-        &executable,
-        &["debug", "models"],
-        &area,
-        None,
-        cancelled,
-        deadline,
-    )
-    .map_err(|error| {
-        log_native_add_failure(
-            request_id,
-            native_process_failure_stage(error),
-            error,
-            started,
-        );
-        error
-    })?;
-    if !parsed.status.success() || !catalog_output_matches(&parsed.stdout, &value) {
-        log::warn!(
-            "native model catalog failure request_id={} stage=native-final-process-validate code=native-catalog-unsupported exit_code={:?} stdout_bytes={} elapsed_ms={}",
-            safe_identifier(request_id)
-                .then_some(request_id)
-                .unwrap_or("invalid"),
-            parsed.status.code(),
-            parsed.stdout.len(),
-            started.elapsed().as_millis()
-        );
-        return Err(NativeProbeError::CatalogUnsupported);
-    }
-    area.cleanup().map_err(|error| {
-        log_native_add_failure(request_id, "native-final-cleanup", error, started);
-        error
-    })?;
-    Ok(())
-}
-
 #[cfg(windows)]
 fn verified_catalog_runtime(
     request_id: &str,
@@ -2149,9 +2051,7 @@ fn verified_catalog_runtime(
             .map_err(|failure| {
                 log::warn!(
                     "native model catalog failure request_id={} stage={} code={} elapsed_ms={}",
-                    safe_identifier(request_id)
-                        .then_some(request_id)
-                        .unwrap_or("invalid"),
+                    log_request_id(request_id),
                     failure.stage,
                     failure.code,
                     started.elapsed().as_millis()
@@ -2296,6 +2196,7 @@ fn extract_verified_cli_from_msix(
     result
 }
 
+#[cfg(test)]
 fn run_after_runtime_verification<T>(
     verify: impl FnOnce() -> Result<PathBuf, NativeProbeError>,
     run: impl FnOnce(&Path) -> Result<T, NativeProbeError>,
@@ -2303,16 +2204,6 @@ fn run_after_runtime_verification<T>(
     let executable = verify()?;
     run(&executable)
 }
-#[cfg(not(windows))]
-pub(crate) fn validate_final_catalog(
-    _: &str,
-    _: &[u8],
-    _: &AtomicBool,
-    _: std::time::Instant,
-) -> Result<(), NativeProbeError> {
-    Err(NativeProbeError::UnsupportedPlatform)
-}
-
 #[cfg(windows)]
 fn fresh_gateway(input: &NativeProbeInput) -> Result<ModelCapabilityReport, NativeProbeError> {
     use crate::app::model_capability::EvidenceScope;
