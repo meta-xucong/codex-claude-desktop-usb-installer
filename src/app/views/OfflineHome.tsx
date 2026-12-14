@@ -433,7 +433,7 @@ export function OfflineHome({
   const [payloadUpdateProgress, setPayloadUpdateProgress] =
     useState<PayloadUpdateProgress | null>(null);
   const [busyAction, setBusyAction] = useState<
-    "install" | "update" | "claudeUpdate" | "launch" | "claude" | "ccswitch" | "logs" | "status" | null
+    "install" | "update" | "claudeUpdate" | "managerUpdate" | "launch" | "claude" | "ccswitch" | "logs" | "status" | null
   >(null);
   const updateTitleId = useId();
   const updateBodyId = useId();
@@ -1164,9 +1164,46 @@ export function OfflineHome({
     ++checkingGeneration.current;
     setUpdatesOpen(false);
   }, [usbGuard?.bundlePath]);
-  const checkBoth = useCallback(() => {
+  type ManagerCheck = Awaited<ReturnType<typeof managerApi.usbManagerCheck>>;
+  const [managerResult, setManagerResult] = useState<ManagerCheck | null>(null);
+  const [managerProgress, setManagerProgress] = useState("");
+  const checkManager = useCallback((generation: number) => {
+    setManagerResult(null);
+    setManagerProgress("");
+    void managerApi.usbManagerCheck().catch(cause => ({
+      kind: "failed" as const, message: errorMessage(cause),
+    })).then(result => { if (generation === checkingGeneration.current) setManagerResult(result); });
+  }, []);
+  const applyManager = async (restore: boolean) => {
+    if (busyAction || !managerResult) return;
+    const generation = checkingGeneration.current;
+    setBusyAction("managerUpdate");
+    setManagerProgress(restore ? t("dual.managerRestore") : "0%");
+    let stop: (() => void) | undefined;
+    try {
+      stop = await listen<[number, number]>("usb-manager://progress", ({payload:[done, total]}) => {
+        if (generation === checkingGeneration.current && total > 0)
+          setManagerProgress(Math.floor(100 * done / total) + "% · " + (total / 1000000).toFixed(1) + " MB");
+      });
+      const restart = await managerApi.usbManagerApply(restore ? "" : managerResult.token ?? "", restore);
+      if (generation === checkingGeneration.current) {
+        setManagerProgress(restart ? t("dual.managerRestart") : "");
+        setManagerResult({kind: "pending"});
+      }
+    } catch (cause) {
+      if (generation === checkingGeneration.current) {
+        setManagerProgress("");
+        setManagerResult({kind: "failed", message: errorMessage(cause)});
+      }
+    } finally {
+      stop?.();
+      setBusyAction(null);
+    }
+  };
+  const checkAll = useCallback(() => {
     const generation = ++checkingGeneration.current;
     setCodexResult(null);
+    checkManager(generation);
     setClaudeResult(null);
     setClaudeUpdateFailure(null);
     setUpdatesOpen(true);
@@ -1178,7 +1215,7 @@ export function OfflineHome({
     void managerApi.usbClaudeCheckUpdate().catch((cause) => ({
       kind: "failed" as const, message: resolveFailure(cause, t).message,
     })).then(result => { if (generation === checkingGeneration.current) setClaudeResult(result); });
-  }, [t]);
+  }, [t, checkManager]);
   const applyClaudeUpdate = async (useBundled = false) => {
     if (busyAction || !claudeResult || claudeResult.kind === "failed") return;
     if (useBundled ? !claudeResult.canSelectBundledGemini : (claudeResult.kind !== "available" && claudeResult.kind !== "recover")) return;
@@ -1225,7 +1262,7 @@ export function OfflineHome({
       setNotice(t("offline.updateRequiresSigned"));
       return;
     }
-    if (dualEdition && !usbGuard?.reinstallAllowed) { checkBoth(); return; }
+    if (dualEdition && !usbGuard?.reinstallAllowed) { checkAll(); return; }
     setBusyAction("update");
     setFailure(null);
     setNotice(null);
@@ -1261,7 +1298,7 @@ export function OfflineHome({
     } finally {
       setBusyAction(null);
     }
-  }, [busyAction, codexPayloadAvailable, dualEdition, usbGuard?.reinstallAllowed, checkBoth, t]);
+  }, [busyAction, codexPayloadAvailable, dualEdition, usbGuard?.reinstallAllowed, checkAll, t]);
 
   const applyCodexPayload = useCallback(async (candidate = pendingCodexUpdate) => {
     if (!candidate || busyAction) return;
@@ -1963,6 +2000,19 @@ export function OfflineHome({
       >
         <h3 id={updateTitleId + "-dual"}>{t("dual.checkUpdates")}</h3>
         <div className="list">
+          <div className="row"><div className="rtext"><strong>{t("dual.manager")}</strong>
+            <div className="sub" role="status">{managerProgress || (!managerResult ? t("offline.updateChecking") :
+              managerResult.kind === "pending" ? t("dual.managerPending") :
+              managerResult.kind === "failed" ? managerResult.message || t("offline.updateUnavailable") :
+              managerResult.kind === "available" ? managerResult.current + " → " + managerResult.latest + " · " + ((managerResult.size ?? 0) / 1000000).toFixed(1) + " MB" :
+              managerResult.current + " · " + t("offline.updateUpToDate"))}</div>
+            {managerResult?.kind === "available" && !managerProgress && <div className="sub">{managerResult.notes}</div>}
+            {managerResult?.rollback && !busyAction && <button className="btn ghost" onClick={() => void applyManager(true)}>{t("dual.managerRestore")}</button>}
+          </div>
+            {busyAction === "managerUpdate" ? <button className="btn ghost" onClick={() => void managerApi.usbManagerCancel()}>{t("dual.managerCancel")}</button> :
+              managerResult?.kind === "failed" ? <button className="btn ghost" disabled={!!busyAction} onClick={() => checkManager(checkingGeneration.current)}>{t("skillRepo.retry")}</button> :
+              managerResult?.kind === "available" && <button className="btn primary" disabled={!!busyAction} onClick={() => void applyManager(false)}>{t("dual.managerApply")}</button>}
+          </div>
           <div className="row"><div className="rtext"><strong>Codex</strong>
             <div className="sub" role="status">{!codexResult ? t("offline.updateChecking") :
               codexResult.kind === "available" ? codexResult.info.currentVersion + " → " + codexResult.info.latestVersion :

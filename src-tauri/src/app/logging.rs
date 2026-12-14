@@ -7,8 +7,62 @@ use url::Url;
 pub const MAX_LOG_FILE_BYTES: u128 = 2 * 1024 * 1024;
 pub const KEEP_LOG_FILES: usize = 5;
 
+struct ActiveLogDir(Option<PathBuf>);
+
 pub fn logs_dir(app: &tauri::AppHandle) -> Option<PathBuf> {
-    app.path().app_log_dir().ok()
+    app.try_state::<ActiveLogDir>().and_then(|dir| dir.0.clone())
+}
+
+fn log_plugin(dir: Option<&Path>) -> tauri::plugin::TauriPlugin<tauri::Wry> {
+    use tauri_plugin_log::{Builder, RotationStrategy, Target, TargetKind, TimezoneStrategy};
+
+    let mut builder = Builder::new().targets([Target::new(TargetKind::Stdout)]);
+    if let Some(dir) = dir {
+        builder = builder.target(Target::new(TargetKind::Folder {
+            path: dir.to_owned(),
+            file_name: Some("codex-app-manager".into()),
+        }));
+    }
+    builder
+        .level(if cfg!(debug_assertions) { log::LevelFilter::Debug } else { log::LevelFilter::Info })
+        .level_for("tao", log::LevelFilter::Warn)
+        .level_for("wry", log::LevelFilter::Warn)
+        .max_file_size(MAX_LOG_FILE_BYTES)
+        .rotation_strategy(RotationStrategy::KeepAll)
+        .timezone_strategy(TimezoneStrategy::UseLocal)
+        .format(|out, message, record| {
+            out.finish(format_args!("[{}] [{}] [{}:{}] {}", record.level(), record.target(),
+                record.file().unwrap_or("?"), record.line().unwrap_or(0), message))
+        })
+        .build()
+}
+
+pub(crate) fn install(app: &tauri::AppHandle) -> tauri::Result<()> {
+    // Register the real writer once on the healthy path. Registration can also
+    // fail when an existing file cannot be opened or rotated in a writable dir.
+    let primary = app.path().app_log_dir().and_then(|dir| {
+        app.plugin(log_plugin(Some(&dir)))?;
+        Ok(dir)
+    });
+    let active = match primary {
+        Ok(dir) => Some(dir),
+        Err(primary_error) => {
+            let fallback = std::env::temp_dir().join(&app.config().identifier).join("logs");
+            match app.plugin(log_plugin(Some(&fallback))) {
+                Ok(()) => {
+                    log::warn!("default log unavailable: {primary_error}; using {}", fallback.display());
+                    Some(fallback)
+                }
+                Err(fallback_error) => {
+                    app.plugin(log_plugin(None))?;
+                    log::warn!("file logging unavailable: default={primary_error}; temporary={fallback_error}");
+                    None
+                }
+            }
+        }
+    };
+    app.manage(ActiveLogDir(active));
+    Ok(())
 }
 
 /// Finalizer reports must survive removal of the Tauri app-data directory.

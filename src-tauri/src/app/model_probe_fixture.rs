@@ -84,6 +84,11 @@ impl Fixture {
                             (429, "application/json", b"{}".to_vec())
                         } else if path == "/v1/responses" && body["model"] == "fixture-unavailable" {
                             (503, "application/json", b"{}".to_vec())
+                        } else if path == "/v1/responses"
+                            && body["model"] == "gpt-6.3-astra"
+                            && body["stream"] != true
+                        {
+                            (400, "application/json", br#"{"error":{"type":"upstream_error"}}"#.to_vec())
                         } else if path == "/v1/responses" {
                             let (kind, bytes) = handle_response(&body, &mut shared.lock().unwrap());
                             (200, kind, bytes)
@@ -181,6 +186,12 @@ fn handle_response(body: &Value, state: &mut GatewayState) -> (&'static str, Vec
     let model = body["model"].as_str().unwrap();
     if body["stream"] == true {
         let input = body["input"].as_str().unwrap();
+        if body.get("tools").is_none() {
+            let token = input.split_once("Reply exactly ").unwrap().1;
+            let response = message(&id, model, token);
+            let event = json!({"type":"response.completed","response":response});
+            return ("text/event-stream", format!("data: {event}\n\n").into_bytes());
+        }
         let token = input
             .split_once("with token ")
             .unwrap()
@@ -387,6 +398,26 @@ fn complete_loopback_workflow_never_certifies_native_shell_or_skills() {
     assert_eq!(client.requests_started(), 15);
     assert_eq!(state.continued_text, 4);
     assert_eq!(state.continued_tools, 3);
+}
+
+#[test]
+fn model_manager_uses_one_stream_request_for_stream_only_and_standard_models() {
+    let fixture = Fixture::start();
+    let client = ProbeClient::new(
+        &fixture.base,
+        "fixture-only-key",
+        Arc::new(AtomicBool::new(false)),
+        Instant::now() + Duration::from_secs(15),
+    )
+    .unwrap();
+    tauri::async_runtime::block_on(async {
+        for model in ["gpt-6.3-astra", "gpt-6.2-astra", "gemini-4-neon", "kimi-k3"] {
+            client.quick_text(model, "fixture").await.unwrap();
+            client.quick_text_with_effort(model, "fixture", "medium").await.unwrap();
+        }
+    });
+    assert_eq!(client.requests_started(), 8);
+    assert_eq!(fixture.state.lock().unwrap().counter, 8);
 }
 
 #[test]

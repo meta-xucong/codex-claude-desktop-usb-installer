@@ -140,13 +140,45 @@ describe("UpstreamModelManagerSheet direct add flow", () => {
     api.manageClaudeModels.mockResolvedValue(state.claude);
     const user = userEvent.setup();
     renderSheet(true);
-    const codex = await screen.findByTestId("upstream-model-configured-only-gemini-4-neon");
+    const codex = await screen.findByTestId("upstream-model-gemini-4-neon");
     expect(within(codex).getByText("已添加到 Codex")).toBeVisible();
     expect(within(codex).queryByRole("button", { name: "探测并添加" })).toBeNull();
     await user.click(screen.getByRole("button", { name: "Claude Code" }));
     const claude = await screen.findByTestId("claude-model-glm-5.3-flash");
     expect(within(claude).getByText("已写入配置")).toBeVisible();
     expect(within(claude).queryByRole("button", { name: "探测并添加" })).toBeNull();
+  });
+
+  it("marks native Codex models already added on cold open and reopen without probing", async () => {
+    const state: { modelIds: string[]; defaultModel: string | null } = import.meta.env.VITE_CODEX_PICKER_QA_STATE
+      ? JSON.parse(import.meta.env.VITE_CODEX_PICKER_QA_STATE)
+      : { modelIds: ["gpt-6-astra", "gpt-6.2-astra", "gpt-6.1-terra"], defaultModel: "gpt-6-astra" };
+    api.manageNativeModelCatalog.mockResolvedValue({
+      ...ready, ...state, status: "ok", connectionFingerprint: listing.connectionFingerprint,
+      credentialFingerprint: listing.credentialFingerprint,
+    });
+    api.gatewayModelProbe.mockResolvedValue({
+      ...listing, models: [...state.modelIds, "gemini-4-neon"].map(id => ({ id, ownedBy: "fixture", selectable: true })),
+    });
+    const user = userEvent.setup();
+    renderSheet(true);
+    for (const pass of ["cold", "reopen"]) {
+      if (pass === "reopen") {
+        await user.click(screen.getByRole("button", { name: "返回首页" }));
+        await user.click(screen.getByRole("button", { name: "重新打开" }));
+      }
+      for (const id of state.modelIds) {
+        const row = within(await screen.findByTestId("upstream-model-" + id));
+        expect(row.getByText("已添加到 Codex")).toBeVisible();
+        expect(row.queryByRole("button", { name: "探测并添加" })).toBeNull();
+      }
+      const other = within(screen.getByTestId("upstream-model-gemini-4-neon"));
+      expect(other.getByRole("button", { name: "探测并添加" })).toBeEnabled();
+    }
+    expect(api.gatewayModelProbe).toHaveBeenCalledTimes(1);
+    expect(api.gatewayModelProbe).toHaveBeenCalledWith(expect.objectContaining({ costConsent: false, selectedModelIds: [] }));
+    expect(api.manageNativeModelCatalog.mock.calls.map(([q]) => q.operation)).toEqual(["state", "state"]);
+    expect(api.manageClaudeModels).not.toHaveBeenCalled();
   });
 
   it("keeps local model membership when the upstream directory rejects", async () => {

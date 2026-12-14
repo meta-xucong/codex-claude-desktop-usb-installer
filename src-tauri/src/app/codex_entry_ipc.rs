@@ -10,12 +10,14 @@ use tauri::Manager;
 
 const MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_CURRENT_DIR_UTF16_UNITS: usize = 4 * 1024;
+const MAX_SKILLPOD_DRAFT_UTF16_UNITS: usize = 2048;
 const MANAGER_LAUNCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, PartialEq, Eq)]
 enum EntryAction {
     Launch,
     OpenFeishuConnection,
+    OpenSkillPodDraft(String),
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -188,6 +190,7 @@ fn handle_connection(
                 crate::dispatch_shell_event(&app, crate::app::shell::ShellEvent::OpenFeishuConnection);
                 Ok(())
             }
+            EntryAction::OpenSkillPodDraft(draft) => handoff_skillpod_draft(&draft),
         }),
         Err(error) => EntryResponse::error(error),
     };
@@ -224,6 +227,16 @@ fn dispatch_request(
     let action = match request.args.as_slice() {
         [] => EntryAction::Launch,
         [arg] if arg == "--connect-feishu" => EntryAction::OpenFeishuConnection,
+        [arg, draft] if arg == "--skillpod-draft" => {
+            if request.current_dir.is_some()
+                || draft.trim().is_empty()
+                || draft.contains('\0')
+                || draft.encode_utf16().count() > MAX_SKILLPOD_DRAFT_UTF16_UNITS
+            {
+                return EntryResponse::error("SkillPod 草稿格式无效。");
+            }
+            EntryAction::OpenSkillPodDraft(draft.clone())
+        }
         _ => return EntryResponse::error("U 盘直接入口不支持附带启动参数，Codex 未启动。"),
     };
     if request.current_dir.as_ref().is_some_and(|path| {
@@ -231,10 +244,50 @@ fn dispatch_request(
     }) {
         return EntryResponse::error("U 盘直接入口工作目录无效，Codex 未启动。");
     }
+    let is_draft = matches!(action, EntryAction::OpenSkillPodDraft(_));
     match dispatch(action) {
+        Ok(()) if is_draft => EntryResponse { ok: true, message: "草稿已转交给随盘 Codex。".into() },
         Ok(()) => EntryResponse::ok(),
         Err(error) => EntryResponse::error(error),
     }
+}
+
+fn skillpod_draft_link(project: &str, draft: &str) -> String {
+    let mut link = url::Url::parse("codex://new").expect("fixed Codex new-chat URI");
+    link.query_pairs_mut().append_pair("path", project).append_pair("prompt", draft);
+    link.into()
+}
+
+fn handoff_skillpod_draft(draft: &str) -> Result<(), String> {
+    use crate::app::usb_guard;
+    use crate::errors::AppError;
+    use std::os::windows::fs::MetadataExt;
+    use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+    const OPEN_CODEX: &str = "请先从这只 U 盘打开随盘 Codex，再回到 SkillPod 重试。";
+    let root = usb_guard::current_usb_codex_root().ok_or(OPEN_CODEX)?;
+    let paths = usb_guard::local_data_paths().map_err(|error| error.to_string())?;
+    let runtime = paths.local_app_data.join("SkillPodCommercial-run");
+    let project = runtime.join("active-project");
+    let agents = project.join(".agents");
+    let skills = agents.join("skills");
+    for path in [&runtime, &project, &agents, &skills] {
+        let metadata = path.symlink_metadata().map_err(|_| "SkillPod 技能项目尚未准备好。")?;
+        if !metadata.is_dir() || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err("SkillPod 技能项目的路径无效。".into());
+        }
+    }
+    let project_text = project.to_str().ok_or("SkillPod 技能项目的路径无效。")?;
+    let link = skillpod_draft_link(project_text, draft);
+    let handed_off = codex_win_engine::sys::handoff_usb_skillpod_draft(
+        &root, &paths.codex_home, &project, &link, || -> Result<(), AppError> {
+            usb_guard::authorize_live_usb_focus(&root)
+        },
+    ).map_err(|error| error.to_string())?;
+    if !handed_off {
+        return Err(OPEN_CODEX.into());
+    }
+    Ok(())
 }
 
 fn valid_request_id(request_id: &str) -> bool {
@@ -662,6 +715,29 @@ mod tests {
             panic!("connection form only accepts the fixed action");
         });
         assert!(!refused.ok);
+    }
+
+    #[test]
+    fn skillpod_draft_action_limits_input_and_encodes_the_new_chat_link() {
+        let draft = "请使用 $product-video-pipeline。\n任务：A & B + C";
+        let make = |text: &str| request(vec!["--skillpod-draft".to_string(), text.into()]);
+        let accepted = dispatch_request(make(draft), |action| {
+            assert_eq!(action, EntryAction::OpenSkillPodDraft(draft.into()));
+            Ok(())
+        });
+        assert!(accepted.ok);
+        let mut wrong_project = make(draft);
+        wrong_project.current_dir = Some("D:\\Other Project".into());
+        for invalid in [make(" "), make("bad\0draft"), make(&"中".repeat(2049)), wrong_project] {
+            assert!(!dispatch_request(invalid, |_| panic!("invalid draft dispatched")).ok);
+        }
+
+        let project = "C:\\SkillPod\\中文 & 视频";
+        let link = url::Url::parse(&skillpod_draft_link(project, draft)).unwrap();
+        assert_eq!(link.scheme(), "codex");
+        assert_eq!(link.host_str(), Some("new"));
+        let actual: Vec<_> = link.query_pairs().into_owned().collect();
+        assert_eq!(actual, vec![("path".into(), project.into()), ("prompt".into(), draft.into())]);
     }
 
     #[test]

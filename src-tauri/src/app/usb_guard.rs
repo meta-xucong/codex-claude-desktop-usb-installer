@@ -85,10 +85,7 @@ const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 static COMPILED_USB_POLICY_MARKER: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/codex-usb-policy-marker.txt"));
 static SUPPRESS_STATUS_AFTER_UNINSTALL: AtomicBool = AtomicBool::new(false);
-/// Formal USB bundles do a complete SHA/AuthentiCode verification after the
-/// local window exists.  Keep this fail-closed marker visible to read-only
-/// status calls so a stale authorized status cannot enable an operation while
-/// the first full scan is still running.
+/// Keep prior authorized status hidden until this manager has checked its own medium.
 static STARTUP_INTEGRITY: std::sync::Mutex<StartupIntegrity> =
     std::sync::Mutex::new(StartupIntegrity::Idle);
 
@@ -111,8 +108,8 @@ impl StartupIntegrity {
             Self::Idle => return None,
             Self::Pending => {
                 let mut status = base_status("starting", "not-running");
-                status.codex_block_reason = Some("U 盘能力包正在进行启动完整性校验".to_string());
-                status.message = "正在校验 U 盘能力包，完成后才会开放 Codex 操作".to_string();
+                status.codex_block_reason = Some("正在确认 U 盘授权".to_string());
+                status.message = "正在确认 U 盘授权".to_string();
                 status
             }
             Self::Failed(error) => {
@@ -944,6 +941,9 @@ pub fn anchor_sha256(bundle_root: &Path) -> Result<String, AppError> {
 }
 
 fn bundle_root_for_executable(executable: &Path) -> Option<PathBuf> {
+    if let Some((layout, _)) = super::usb_manager_update::overlay() {
+        return Some(layout.root.clone());
+    }
     let parent = executable.parent()?.to_path_buf();
     if parent.join("manifest.json").is_file() && parent.join("payload").is_dir() {
         return Some(parent);
@@ -1370,18 +1370,17 @@ fn signed_codex_authorization(
     let Some((bundle, fingerprint, license, lease)) = signed_usb_identity(phase)? else {
         return Ok(None);
     };
-    let (anchor, direct_entry_required) = if installed_launch && signed_required() && fingerprint.anchor_schema == ANCHOR_SCHEMA_V3 {
-        crate::app::usb_bundle::verify_installed_launch(&bundle)
+    let direct_entry_required = if installed_launch && signed_required() && fingerprint.anchor_schema == ANCHOR_SCHEMA_V3 {
+        crate::app::usb_bundle::verify_installed_launch(&bundle, &fingerprint.anchor_sha256)
     } else {
-        verify_runtime_bundle_integrity(&bundle)
-            .map(|report| (report.anchor_sha256, report.direct_entry_required))
+        verify_runtime_bundle_integrity(&bundle).and_then(|report| {
+            if !report.anchor_sha256.eq_ignore_ascii_case(&fingerprint.anchor_sha256) {
+                return Err(engine(format!("usb_bundle_anchor_changed phase={phase}：现场锚点与物理观察不一致")));
+            }
+            Ok(report.direct_entry_required)
+        })
     }
     .map_err(|error| engine(format!("usb_bundle_invalid phase={phase}：{error}")))?;
-    if !anchor.eq_ignore_ascii_case(&fingerprint.anchor_sha256) {
-        return Err(engine(format!(
-            "usb_bundle_anchor_changed phase={phase}：现场锚点与物理观察不一致"
-        )));
-    }
     let codex_root = usb_codex_root(&bundle);
     Ok(Some(SignedUsbAuthorization {
         lease_id: Some(uuid::Uuid::parse_str(&lease.lease_id).map_err(|_| engine("当前 U 盘租约编号无效"))?),
@@ -2261,12 +2260,16 @@ fn local_revocation_preflight(
     None
 }
 
-/// Perform the small, read-only portion of startup validation. The expensive
-/// SHA/AuthentiCode walk is deliberately deferred until after the local shell
-/// exists when the machine already has the runtimes needed to render it. No
-/// install, recovery, lease, or Codex operation is allowed while the returned
-/// `IntegrityPending` state is active.
-fn startup_preflight_impl(complete_integrity: bool) -> Result<StartupPreflight, AppError> {
+/// Passed once from preflight to the startup worker, never persisted or shared across opens.
+pub(crate) struct PreflightLicense(UsbLicense);
+
+impl PreflightLicense {
+    fn matches(&self, current: &UsbLicense, observed: &UsbFingerprint) -> bool {
+        self.0 == *current && license_core::fingerprints_match(&self.0.fingerprint, observed)
+    }
+}
+
+fn startup_preflight_impl(complete_integrity: bool, proof: &mut Option<PreflightLicense>) -> Result<StartupPreflight, AppError> {
     if !guard_required() {
         set_startup_integrity_pending(false);
         return Ok(StartupPreflight::Ready);
@@ -2284,7 +2287,7 @@ fn startup_preflight_impl(complete_integrity: bool) -> Result<StartupPreflight, 
         Err(error) => Err(format!(
             "usb_license_invalid：启动前许可证读取失败：{error}"
         )),
-        Ok(Some(license)) => match validate_license(&license, fingerprint) {
+        Ok(Some(license)) => match validate_current_license(&license, fingerprint, proof.as_ref()) {
             Err(error) => Err(format!(
                 "usb_license_invalid：启动前许可证校验失败：{error}"
             )),
@@ -2303,7 +2306,14 @@ fn startup_preflight_impl(complete_integrity: bool) -> Result<StartupPreflight, 
         Ok(None) => Ok(None),
     };
     let (license_reason, revocation_restriction) = match license {
-        Ok(Some((license, signed))) => (None, local_revocation_preflight(&bundle, &license, fingerprint, signed)),
+        Ok(Some((license, signed))) => {
+            if !super::usb_manager_update::matches_base(&bundle, &fingerprint.anchor_sha256, &license.installation_id) {
+                return Err(engine("更新管理器与本盘授权不匹配"));
+            }
+            let restriction = local_revocation_preflight(&bundle, &license, fingerprint, signed);
+            *proof = (signed && signed_required()).then_some(PreflightLicense(license));
+            (None, restriction)
+        }
         Ok(None) => (None, None),
         Err(reason) => (Some(reason), None),
     };
@@ -2337,20 +2347,22 @@ fn startup_preflight_impl(complete_integrity: bool) -> Result<StartupPreflight, 
     }
 }
 
-/// Read-only launch preflight. It returns quickly after validating the fixed
-/// bundle shape, removable NTFS identity, license syntax/binding and local
-/// data boundary. The full immutable tree check is performed by the manager
-/// worker before any lease, recovery, shortcut or Codex operation is enabled.
-pub fn startup_preflight() -> Result<StartupPreflight, AppError> {
-    startup_preflight_impl(false)
+/// Validate the medium before the local shell opens. The worker establishes the lease.
+pub(crate) fn startup_preflight(proof: &mut Option<PreflightLicense>) -> Result<StartupPreflight, AppError> {
+    startup_preflight_impl(false, proof)
 }
 
 /// Complete the preflight synchronously for machines that need a bundled
 /// runtime installed before a Tauri window can be created. This preserves the
 /// old fail-closed prerequisite path while the normal path gets a visible
 /// local shell first.
-pub fn complete_startup_preflight() -> Result<StartupPreflight, AppError> {
-    startup_preflight_impl(true)
+pub(crate) fn complete_startup_preflight(proof: &mut Option<PreflightLicense>) -> Result<StartupPreflight, AppError> {
+    startup_preflight_impl(true, proof)
+}
+
+fn validate_current_license(license: &UsbLicense, physical: &UsbFingerprint, proof: Option<&PreflightLicense>) -> Result<bool, AppError> {
+    if proof.is_some_and(|prior| prior.matches(license, physical)) { return Ok(true); }
+    validate_license(license, physical)
 }
 
 pub fn startup_integrity_pending() -> bool {
@@ -3601,18 +3613,18 @@ pub(crate) fn handle_startup_revocation_decision_for_test(
 
 #[cfg(target_os = "windows")]
 pub fn start_for_manager() -> Result<UsbGuardStatus, AppError> {
-    start_manager_guard(false)
+    start_manager_guard(false, None)
 }
 
 #[cfg(target_os = "windows")]
-pub fn start_for_manager_on_open() -> Result<UsbGuardStatus, AppError> {
-    start_manager_guard(true)
+pub(crate) fn start_for_manager_on_open(proof: Option<PreflightLicense>) -> Result<UsbGuardStatus, AppError> {
+    start_manager_guard(true, proof)
 }
 
 #[cfg(target_os = "windows")]
-fn start_manager_guard(allow_installed_reopen: bool) -> Result<UsbGuardStatus, AppError> {
+fn start_manager_guard(allow_installed_reopen: bool, proof: Option<PreflightLicense>) -> Result<UsbGuardStatus, AppError> {
     let started = std::time::Instant::now();
-    let result = start_for_manager_inner(allow_installed_reopen);
+    let result = start_for_manager_inner(allow_installed_reopen, proof);
     log::info!("USB check stage=guard_total pid={} manager_open={} result={} elapsed_ms={}",
         std::process::id(), allow_installed_reopen,
         result.as_ref().map(|status| status.status.as_str()).unwrap_or("error"), started.elapsed().as_millis());
@@ -4306,38 +4318,21 @@ fn retry_pending_revocation_once() -> Result<(), AppError> {
 }
 
 #[cfg(target_os = "windows")]
-fn startup_journals_clear(bundle: &Path, local: &Path) -> bool {
-    [local.join("install-transactions"), local.join("msix-policy-transactions"), bundle.join(".staging"),
-        bundle.join("apps/.codex-app-manager-staging")]
-        .iter().all(|dir| match fs::read_dir(dir) {
-            Ok(mut entries) => entries.next().is_none(),
-            Err(e) => e.kind() == io::ErrorKind::NotFound,
-        })
-}
-
-#[cfg(windows)]
-fn manager_open_mode(bundle: &Path, local: &Path, active_host: bool, store: impl FnOnce() -> super::provenance::ProvenanceStore) -> Option<&'static str> {
-    if !startup_journals_clear(bundle, local) { return None; }
-    match fs::symlink_metadata(usb_codex_root(bundle)) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Some("first_open"),
-        Ok(_) if active_host && startup_install_matches(bundle, &store()) => Some("installed"),
-        _ => None,
+fn manager_open_full_check_reason(bundle: &Path, local: Option<&Path>) -> Option<&'static str> {
+    let Some(local) = local else { return Some("full_local_dir_unavailable"); };
+    for (dir, reason) in [
+        (local.join("install-transactions"), "full_install_transaction"),
+        (local.join("msix-policy-transactions"), "full_policy_transaction"),
+        (bundle.join(".staging"), "full_update_staging"),
+        (bundle.join("apps/.codex-app-manager-staging"), "full_portable_staging"),
+    ] {
+        match fs::read_dir(dir) {
+            Ok(mut entries) => if entries.next().is_some() { return Some(reason); },
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Some(reason),
+        }
     }
-}
-
-#[cfg(target_os = "windows")]
-fn startup_install_matches(bundle: &Path, store: &super::provenance::ProvenanceStore) -> bool {
-    let Some(installed) = codex_win_engine::detect_portable_install(&usb_codex_root(bundle)) else {
-        return false;
-    };
-    !installed.app_version_unavailable
-        && store.managed.iter().any(|record| {
-            record.source == "manager-installed-usb-portable"
-                && record.build == codex_win_engine::version_key(&installed.version)
-                && codex_win_engine::same_windows_path(Path::new(&record.path), Path::new(&installed.path))
-        })
-        && super::offline_payload::declared_desktop_version(&bundle.join("CodexAppManager.exe"))
-            .is_ok_and(|version| version == installed.version)
+    None
 }
 
 #[cfg(target_os = "windows")]
@@ -4350,7 +4345,7 @@ fn timed_integrity<T>(mode: &str, verify: impl FnOnce() -> Result<T, AppError>) 
 }
 
 #[cfg(target_os = "windows")]
-fn start_for_manager_inner(allow_installed_reopen: bool) -> Result<UsbGuardStatus, AppError> {
+fn start_for_manager_inner(allow_installed_reopen: bool, proof: Option<PreflightLicense>) -> Result<UsbGuardStatus, AppError> {
     let binding_started = std::time::Instant::now();
     let executable =
         std::env::current_exe().map_err(|error| engine(format!("无法确定安装器路径: {error}")))?;
@@ -4400,7 +4395,7 @@ fn start_for_manager_inner(allow_installed_reopen: bool) -> Result<UsbGuardStatu
         }
     };
     let (license, signed) = match existing_license {
-        Some(license) => match validate_license(&license, &fingerprint) {
+        Some(license) => match validate_current_license(&license, &fingerprint, proof.as_ref()) {
             Ok(signed) => (license, signed),
             Err(error) => {
                 let mut status = base_status("mismatch", "not-running");
@@ -4526,7 +4521,7 @@ fn start_for_manager_inner(allow_installed_reopen: bool) -> Result<UsbGuardStatu
         // A prior verified revoked receipt permits an offline revoked lock and
         // narrow cleanup even if registration needs repair. Active/reinstall
         // paths always require a valid current registration.
-        if !locally_revoked {
+        if has_revoked_history && !locally_revoked {
             if let Err(error) = crate::app::usb_revocation::load_registration(
                 &observed_bundle_root,
                 &license,
@@ -4546,29 +4541,33 @@ fn start_for_manager_inner(allow_installed_reopen: bool) -> Result<UsbGuardStatu
         }
 
         if !locally_revoked && !recovery_payload_missing {
-            // Recovered, ambiguous and partially deployed installs keep the full check.
-            // A clean first open can defer deployment inputs until offline_payload_stage.
-            let mode = if allow_installed_reopen && signed_required() && signed
+            // Opening the manager consumes the same release files on a new or a known host.
+            // Install/update and any pending recovery still verify their deployment inputs.
+            let full_reason = if allow_installed_reopen && signed_required() && signed
                 && fingerprint.anchor_schema == ANCHOR_SCHEMA_V3 && !has_revoked_history
             {
-                super::paths::data_dir().and_then(|local| {
-                    let active_host = snapshot.has_verified_host_receipt && matches!(snapshot.decision,
-                        Some(crate::app::usb_revocation::Decision::ActiveOffline { .. }));
-                    manager_open_mode(&observed_bundle_root, &local, active_host, super::provenance::ProvenanceStore::load)
-                })
-            } else { None };
-            let checked = timed_integrity(mode.unwrap_or("full"), || {
-                let report = if mode.is_some() {
-                    super::usb_bundle::verify_manager_open(&observed_bundle_root)?
+                manager_open_full_check_reason(&observed_bundle_root, super::paths::data_dir().as_deref())
+            } else if has_revoked_history { Some("full_revoked_history") } else { Some("full") };
+            let mode = full_reason.unwrap_or(if snapshot.has_verified_host_receipt { "host_open" } else { "first_host_open" });
+            let checked = timed_integrity(mode, || {
+                let digest = if full_reason.is_none() {
+                    super::usb_bundle::verify_manager_open(&observed_bundle_root, &fingerprint.anchor_sha256)?
                 } else {
-                    verify_runtime_bundle_integrity(&observed_bundle_root)?
+                    let report = verify_runtime_bundle_integrity(&observed_bundle_root)?;
+                    if !report.anchor_sha256.eq_ignore_ascii_case(&fingerprint.anchor_sha256) {
+                        return Err(engine("启动校验期间 U 盘清单发生变化"));
+                    }
+                    super::usb_manager_update::overlay().map(|(_, v)| v.sha256.clone()).unwrap_or(report.manager_digest)
                 };
-                if !report.anchor_sha256.eq_ignore_ascii_case(&fingerprint.anchor_sha256) {
-                    return Err(engine("启动校验期间 U 盘清单发生变化"));
+                if !super::usb_manager_update::matches_base(&observed_bundle_root, &fingerprint.anchor_sha256, &license.installation_id) {
+                    return Err(engine("启动期间管理器绑定发生变化"));
                 }
-                if codex_win_engine::same_windows_path(&executable, &observed_bundle_root.join("CodexAppManager.exe")) {
-                    verified_manager_digest = Some(report.manager_digest);
+                if super::usb_manager_update::overlay().is_none()
+                    && !codex_win_engine::same_windows_path(&executable, &observed_bundle_root.join("CodexAppManager.exe"))
+                    && file_sha256(&executable)? != digest {
+                    return Err(engine("运行中的管理器与当前签名发布不符"));
                 }
+                verified_manager_digest = Some(digest);
                 Ok(())
             });
             if let Err(error) = checked {
@@ -4661,7 +4660,10 @@ fn start_for_manager_inner(allow_installed_reopen: bool) -> Result<UsbGuardStatu
                 revocation_state_version = state_version;
             }
             crate::app::usb_revocation::Decision::LegacyUnenrolled => {
-                revocation_state = "remote_unenrolled".to_string();
+                return finish_restricted_start(revocation_restricted_status(
+                    &observation, &fingerprint, true, "registration_required_repair", None, false,
+                    "启动期间 U 盘登记策略发生变化，请重新打开管理器。",
+                ));
             }
         }
 
@@ -5188,28 +5190,31 @@ pub fn guard_requested() -> bool {
 mod tests {
     use super::*;
 
+    #[test]
+    fn preflight_proof_requires_the_same_medium_and_whole_license() {
+        let fp = UsbFingerprint {volume_serial: 9, anchor_sha256: "a".repeat(64),
+            bundle_relative_path: "release".into(), anchor_schema: ANCHOR_SCHEMA_V3};
+        let mut license = new_unsigned_license(fp.clone());
+        let proof = PreflightLicense(license.clone());
+        assert!(proof.matches(&license, &fp));
+        let mut other = fp.clone();
+        other.volume_serial += 1;
+        assert!(!proof.matches(&license, &other));
+        license.installation_id.push('x');
+        assert!(!proof.matches(&license, &fp));
+    }
+
     #[cfg(windows)]
     #[test]
-    #[ignore = "requires a disposable unpacked Windows Codex release fixture"]
-    fn installed_startup_matches_local_build_and_excludes_recovery() {
-        let root = PathBuf::from(std::env::var_os("USB_OPEN_TEST_INSTALLED_BUNDLE").unwrap());
-        let local = root.join("test-local");
-        assert!(local.is_dir() && root.join("disposable-test-root").is_file());
-        let installed = codex_win_engine::detect_portable_install(&usb_codex_root(&root)).unwrap();
-        let mut store = crate::app::provenance::ProvenanceStore::default();
-        assert_eq!(manager_open_mode(&root, &local, true, || store.clone()), None);
-        store.record(installed.path.clone(), codex_win_engine::version_key(&installed.version), "manager-installed-usb-portable");
-        assert_eq!(manager_open_mode(&root, &local, true, || store.clone()), Some("installed"));
-        for journal_dir in [root.join(".staging"), local.join("install-transactions"), local.join("msix-policy-transactions")] {
-            fs::create_dir_all(&journal_dir).unwrap();
-            let journal = journal_dir.join("recovery.json");
-            fs::write(&journal, b"pending").unwrap();
-            assert_eq!(manager_open_mode(&root, &local, true, || store.clone()), None);
-            fs::remove_file(journal).unwrap();
-        }
-        assert_eq!(manager_open_mode(&root, &local, true, || store.clone()), Some("installed"));
-        store.managed[0].build += 1;
-        assert_eq!(manager_open_mode(&root, &local, true, || store.clone()), None);
+    fn open_on_a_new_host_with_portable_codex_does_not_require_install_history() {
+        let root = std::env::temp_dir().join(format!("usb-moved-open-{}", Uuid::new_v4()));
+        let local = root.join("new-host");
+        fs::create_dir_all(&local).unwrap();
+        assert_eq!(manager_open_full_check_reason(&root, Some(&local)), None);
+        fs::create_dir_all(usb_codex_root(&root)).unwrap();
+        assert_eq!(manager_open_full_check_reason(&root, Some(&local)), None);
+        assert_eq!(manager_open_full_check_reason(&root, None), Some("full_local_dir_unavailable"));
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(windows)]
@@ -5230,22 +5235,28 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
-    fn first_open_defers_media_only_on_a_clean_install() {
+    fn pending_or_unreadable_recovery_state_keeps_full_verification_on_open() {
         let root = std::env::temp_dir().join(format!("usb-first-open-{}", Uuid::new_v4()));
         let local = root.join("local");
         fs::create_dir_all(&local).unwrap();
-        let mode = || manager_open_mode(&root, &local, false, || panic!("no host provenance needed"));
-        assert_eq!(mode(), Some("first_open"));
-        for journal in [local.join("install-transactions"), local.join("msix-policy-transactions"),
-            root.join(".staging"), root.join("apps/.codex-app-manager-staging")] {
+        let reason = || manager_open_full_check_reason(&root, Some(&local));
+        for (journal, expected) in [
+            (local.join("install-transactions"), "full_install_transaction"),
+            (local.join("msix-policy-transactions"), "full_policy_transaction"),
+            (root.join(".staging"), "full_update_staging"),
+            (root.join("apps/.codex-app-manager-staging"), "full_portable_staging"),
+        ] {
             fs::create_dir_all(&journal).unwrap();
             let item = journal.join("pending");
             fs::write(&item, b"pending").unwrap();
-            assert_eq!(mode(), None);
+            assert_eq!(reason(), Some(expected));
             fs::remove_file(item).unwrap();
+            assert_eq!(reason(), None);
+            fs::remove_dir(&journal).unwrap();
+            fs::write(&journal, b"not a directory").unwrap();
+            assert_eq!(reason(), Some(expected));
+            fs::remove_file(journal).unwrap();
         }
-        fs::create_dir_all(usb_codex_root(&root)).unwrap();
-        assert_eq!(mode(), None);
         fs::remove_dir_all(root).unwrap();
     }
 

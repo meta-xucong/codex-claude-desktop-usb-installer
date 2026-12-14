@@ -610,6 +610,7 @@ dependencies = [
  "toml 0.8.2",
  "toml_edit 0.20.2",
  "url",
+ "usb-manager-update",
  "uuid",
  "webview2-com",
  "windows-core 0.61.2",
@@ -5041,6 +5042,20 @@ dependencies = [
  "serde",
  "unic-ucd-ident",
  "url",
+]
+
+[[package]]
+name = "usb-manager-update"
+version = "0.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "codex-usb-license",
+ "ed25519-dalek",
+ "serde",
+ "serde_json",
+ "sha2 0.11.0",
+ "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

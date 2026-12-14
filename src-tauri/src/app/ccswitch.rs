@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde::Serialize;
 use sha2::Digest as _;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle};
 
 use crate::errors::AppError;
 
@@ -459,6 +459,16 @@ fn write_managed_marker(install_dir: &Path) -> Result<(), AppError> {
 }
 
 fn verify_source_executable(source: &Path) -> Result<(), AppError> {
+    let relative = if source.ends_with("resources/ccswitch/CodexSwitch.exe") {
+        "resources/ccswitch/CodexSwitch.exe"
+    } else {
+        "ccswitch/CodexSwitch.exe"
+    };
+    let signed = super::usb_guard::deferred_usb_digest(source, relative)?;
+    verify_source_against_manifest(source, signed.as_deref())
+}
+
+fn verify_source_against_manifest(source: &Path, signed: Option<&str>) -> Result<(), AppError> {
     let source_dir = source
         .parent()
         .ok_or_else(|| AppError::Engine("无法确定 CCSwitch 载荷目录".to_string()))?;
@@ -480,12 +490,8 @@ fn verify_source_executable(source: &Path) -> Result<(), AppError> {
             "CCSwitch manifest 中的 sha256 无效".to_string(),
         ));
     }
-    if source.ends_with("resources/ccswitch/CodexSwitch.exe") {
-        if let Some(signed) = super::usb_guard::deferred_usb_digest(source, "resources/ccswitch/CodexSwitch.exe")? {
-            if !signed.eq_ignore_ascii_case(expected) {
-                return Err(AppError::Engine("CCSwitch 备用程序清单与当前签名发布不符".into()));
-            }
-        }
+    if signed.is_some_and(|digest| !digest.eq_ignore_ascii_case(expected)) {
+        return Err(AppError::Engine("CCSwitch 程序清单与当前签名发布不符".into()));
     }
     let actual = sha256_file(source)?;
     if !actual.eq_ignore_ascii_case(expected) {
@@ -1090,9 +1096,9 @@ fn launch_with_intent(
         return Ok(report_missing("当前平台不支持自动启动 Windows CCSwitch"));
     }
 
-    let executable = std::env::current_exe()
+    let executable = crate::app::usb_manager_update::resource_exe()
         .map_err(|error| AppError::Internal(format!("无法确定安装器路径: {error}")))?;
-    let resource_dir = app.path().resource_dir().ok();
+    let resource_dir = crate::app::usb_manager_update::resource_dir(app).ok();
     log::info!(
         "CCSwitch launch requested manager={} resource_dir={} candidates={:?}",
         executable.display(),
@@ -1719,6 +1725,9 @@ mod tests {
         assert!(verify_source_executable(&executable).is_ok());
         fs::write(&executable, b"tampered payload").unwrap();
         assert!(verify_source_executable(&executable).is_err());
+        let replacement = super::sha256_file(&executable).unwrap();
+        fs::write(dir.join("manifest.json"), serde_json::json!({"artifact":{"sha256":replacement}}).to_string()).unwrap();
+        assert!(super::verify_source_against_manifest(&executable, Some(&hash)).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

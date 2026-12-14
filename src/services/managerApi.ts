@@ -1276,6 +1276,18 @@ export const managerApi = {
     }
     return managerUpdateAvailable(update);
   },
+  async usbManagerCheck(): Promise<{
+    kind: "available" | "pending" | "current" | "failed"; current?: number; latest?: number;
+    size?: number; token?: string; rollback?: boolean; message?: string; notes?: string;
+  }> {
+    return invoke("usb_manager_check");
+  },
+  async usbManagerApply(token: string, rollback: boolean): Promise<boolean> {
+    return invoke("usb_manager_apply", {token, rollback});
+  },
+  async usbManagerCancel(): Promise<void> {
+    return invoke("usb_manager_cancel");
+  },
   // Codex payload update channel (docs/UPDATE-CHANNELS.md § "Channel: codex").
   // check is read-only; apply runs only on an explicit user click and
   // re-validates everything server-side.

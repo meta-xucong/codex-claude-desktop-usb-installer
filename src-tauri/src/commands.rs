@@ -3412,6 +3412,37 @@ pub async fn usb_claude_prepare(app: AppHandle, state: State<'_, ManagerState>, 
 }
 
 #[tauri::command]
+pub async fn usb_manager_check() -> Result<serde_json::Value, CommandError> {
+    tauri::async_runtime::spawn_blocking(crate::app::usb_manager_update::check).await
+        .map_err(|e| AppError::Internal(e.to_string()))?.map_err(|e| AppError::Engine(e).into())
+}
+
+#[tauri::command]
+pub fn usb_manager_cancel() {
+    crate::app::usb_manager_update::cancel();
+}
+
+#[tauri::command]
+pub async fn usb_manager_apply(app: AppHandle, state: State<'_, ManagerState>, token: String, rollback: bool) -> Result<bool, CommandError> {
+    let op = begin_guard(&state, OperationKind::Update)?;
+    state.operations.set_phase(op.token(), OperationPhase::Finishing)
+        .map_err(|e| AppError::Engine(e.to_string()))?;
+    let events = app.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        crate::app::usb_manager_update::apply(token, rollback, |bytes, total| {
+            let _ = events.emit("usb-manager://progress", (bytes, total));
+        })
+    }).await.map_err(|e| AppError::Internal(e.to_string()))?.map_err(AppError::Engine)?;
+    #[cfg(windows)]
+    if crate::app::usb_manager_update::restart_if_idle().map_err(AppError::Engine)? {
+        drop(op);
+        crate::exit_after_confirm(&app);
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
 pub async fn usb_claude_check_update() -> Result<serde_json::Value, CommandError> {
     tauri::async_runtime::spawn_blocking(crate::app::claude_desktop::check_update).await
         .map_err(|e| AppError::Internal(e.to_string()))?.map_err(Into::into)
@@ -3678,6 +3709,10 @@ pub async fn initialize_usb_host(
         }
         if let Err(error) = setup {
             log::warn!("USB initialization needs attention: {}", error.code());
+        }
+        // Seed the shipped native models once after account setup. Manual catalogs are merged in place.
+        if let Err(error) = crate::app::model_catalog::preflight_usb_catalog() {
+            log::warn!("USB default models deferred until Codex launch: {}", error.code());
         }
         log::info!("USB host initialization completed");
         Ok(after)

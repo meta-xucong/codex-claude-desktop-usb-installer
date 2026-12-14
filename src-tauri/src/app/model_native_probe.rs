@@ -30,12 +30,12 @@ const MAX_PROTOCOL_LINE_BYTES: usize = 256 * 1024;
 const MAX_PROTOCOL_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 // `debug models` serializes a normalized catalog and may add runtime defaults
 // and derived fields. Keep the capture bounded while leaving room for the
-// largest accepted 1 MiB candidate plus JSON formatting/normalization.
-const MAX_CAPTURE_BYTES: usize = 2 * 1024 * 1024;
+// largest accepted 2 MiB local candidate plus JSON formatting/normalization.
+const MAX_CAPTURE_BYTES: usize = MAX_CATALOG_BYTES * 2;
 const MAX_PROTOCOL_MESSAGES: usize = 512;
 const MAX_PROTOCOL_REQUESTS: usize = 128;
 const MAX_STREAM_BYTES: usize = 256 * 1024;
-const MAX_CATALOG_BYTES: usize = crate::app::model_probe::BODY_LIMIT;
+const MAX_CATALOG_BYTES: usize = crate::app::model_catalog::CATALOG_LIMIT;
 const MAX_VERSION_BYTES: usize = 16 * 1024;
 const MAX_EXECUTABLE_BYTES: u64 = 1024 * 1024 * 1024;
 const TEMP_AREA_OWNER_MARKER: &str = ".codex-native-probe-owner";
@@ -3830,9 +3830,9 @@ mod tests {
 
     #[test]
     fn native_catalog_and_cli_capture_limits_cover_the_supported_catalog_size() {
-        assert_eq!(MAX_CATALOG_BYTES, crate::app::model_probe::BODY_LIMIT);
+        assert_eq!(MAX_CATALOG_BYTES, crate::app::model_catalog::CATALOG_LIMIT);
         const { assert!(MAX_CAPTURE_BYTES >= MAX_CATALOG_BYTES * 2) };
-        assert_eq!(MAX_CAPTURE_BYTES, 2 * 1024 * 1024);
+        assert_eq!(MAX_CAPTURE_BYTES, 4 * 1024 * 1024);
         for (limit, allows) in [
             (MAX_CATALOG_BYTES - 1, true),
             (MAX_CATALOG_BYTES, true),

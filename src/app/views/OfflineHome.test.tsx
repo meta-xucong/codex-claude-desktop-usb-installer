@@ -23,6 +23,9 @@ vi.mock("../../services/managerApi", async (importOriginal) => {
       winInstallHistoricalRelease: vi.fn(),
       winLaunch: vi.fn(),
       usbClaudeStatus: vi.fn(),
+      usbManagerCheck: vi.fn().mockResolvedValue({kind:"current",current:2026121402}),
+      usbManagerApply: vi.fn().mockResolvedValue(false),
+      usbManagerCancel: vi.fn(),
       usbClaudeCheckUpdate: vi.fn().mockResolvedValue({kind:"none"}),
       usbClaudeUpdate: vi.fn(),
       usbClaudePrepare: vi.fn(),
@@ -146,6 +149,34 @@ describe("OfflineHome", () => {
     await waitFor(() => expect(api.usbClaudeStatus).toHaveBeenCalled());
     expect(screen.queryByRole("button", { name: "启动 Claude" })).not.toBeInTheDocument();
     expect(api.usbClaudePrepare).not.toHaveBeenCalled();
+  });
+
+  it("checks the USB manager only on demand and stages only the selected manager", async () => {
+    api.winStatus.mockResolvedValue(installedDual);
+    api.usbManagerCheck.mockResolvedValueOnce({kind:"available",token:"mgr-3",current:2026121402,latest:2026121403,size:30522880});
+    api.checkCodexPayloadUpdate.mockResolvedValue({kind:"none"});
+    renderView();
+    const check = await screen.findByTestId("codex-payload-update");
+    expect(api.usbManagerCheck).not.toHaveBeenCalled();
+    await userEvent.click(check);
+    await userEvent.click(await screen.findByRole("button",{name:"更新管理器"}));
+    expect(await screen.findByText(/退出两端后/)).toBeVisible();
+    expect(api.usbManagerApply).toHaveBeenCalledWith("mgr-3", false);
+    expect(api.usbClaudeUpdate).not.toHaveBeenCalled();
+    expect(api.applyCodexPayloadUpdate).not.toHaveBeenCalled();
+  });
+
+  it("does not block desktop update results when the manager feed fails", async () => {
+    api.winStatus.mockResolvedValue(installedDual);
+    api.usbManagerCheck.mockRejectedValueOnce(new Error("manager-feed-offline"));
+    api.usbClaudeCheckUpdate.mockResolvedValueOnce({kind:"available",currentVersion:"6.1",latestVersion:"6.2",codeVersion:"2.5",expected:"6.2/2.5"});
+    renderView();
+    await userEvent.click(await screen.findByTestId("codex-payload-update"));
+    expect(await screen.findByText("manager-feed-offline")).toBeVisible();
+    expect(await screen.findByRole("button",{name:"更新 Claude"})).toBeEnabled();
+    await userEvent.click(within(screen.getByRole("dialog")).getByRole("button",{name:"重试"}));
+    await waitFor(() => expect(api.usbManagerCheck).toHaveBeenCalledTimes(2));
+    expect(api.usbClaudeCheckUpdate).toHaveBeenCalledTimes(1);
   });
 
   it("keeps Claude transfer progress, failure detail and retry in the update sheet", async () => {
@@ -472,6 +503,9 @@ describe("OfflineHome", () => {
   });
   beforeEach(() => {
     vi.resetAllMocks();
+    api.usbManagerCheck.mockResolvedValue({kind:"current",current:2026121402});
+    api.usbManagerApply.mockResolvedValue(false);
+    api.usbClaudeCheckUpdate.mockResolvedValue({kind:'none'});
     api.usbClaudeStatus.mockResolvedValue("ready");
     api.usbClaudePrepare.mockResolvedValue();
     localStorage.removeItem("codex-usb-ccswitch-injection-issue-v1");

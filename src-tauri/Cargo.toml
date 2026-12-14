@@ -50,6 +50,7 @@ url = "2.5"
 tauri-build = { version = "2.6.2", features = [] }
 
 [dependencies]
+usb-manager-update = { path = "../crates/usb-manager-update" }
 base64 = "0.23"
 codex-usb-license = { path = "../crates/codex-usb-license" }
 codex-mac-engine = { path = "../crates/codex-mac-engine" }

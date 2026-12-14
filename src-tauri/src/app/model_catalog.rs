@@ -28,6 +28,10 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, fs};
 
+// The 50957 catalog with Astra leaves less than 30 KiB at 1 MiB.
+// Only local model catalogs need more room. HTTP and settings limits stay unchanged.
+pub(crate) const CATALOG_LIMIT: usize = 2 * 1024 * 1024;
+const ASTRA: &str = "gpt-6.3-astra";
 const CATALOG_FILE_NAME: &str = "codex-usb-native-model-catalog.json";
 const SIDECAR_FILE_NAME: &str = "codex-usb-model-capabilities.json";
 const CONFIG_FILE_NAME: &str = "config.toml";
@@ -47,7 +51,7 @@ const CONFIG_END: &str = "# END CODEX-USB-NATIVE-MODEL-CATALOG v1";
 static REFRESH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static CATALOG_MUTATION_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 pub(crate) static FILE_LOCK: Mutex<()> = Mutex::new(());
-static PREPARED_NATIVE_CATALOG: Mutex<Option<(PathBuf, Value)>> = Mutex::new(None);
+static PREPARED_NATIVE_CATALOG: Mutex<Option<(NativeCatalogSource, Value)>> = Mutex::new(None);
 static RELOAD_MARKER_LOCK: Mutex<()> = Mutex::new(());
 const RUN_HISTORY_LIMIT: usize = 256;
 static RUNS: Mutex<RunRegistry> = Mutex::new(RunRegistry {
@@ -1216,7 +1220,84 @@ fn action_report(
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct NativeCatalogSource {
+    home: PathBuf,
+    installation: Option<PathBuf>,
+    version: Option<String>,
+}
+
+fn visible_native_ids(catalog: &Value) -> Vec<String> {
+    catalog["models"].as_array().into_iter().flatten()
+        .filter(|row| row["visibility"] == "list" && row["supported_in_api"] == true)
+        .filter_map(|row| row["slug"].as_str().map(str::to_owned))
+        .collect()
+}
+
+impl NativeCatalogSource {
+    fn new(home: &Path, installation: Option<PathBuf>) -> Self {
+        let version = installation.as_ref()
+            .and_then(|root| fs::read_to_string(root.join("resources/owl-app.ini")).ok())
+            .and_then(|ini| ini.lines().find_map(|line| line.trim().strip_prefix("AppVersion=").map(str::to_owned)));
+        Self { home: home.to_owned(), installation, version }
+    }
+
+    fn current(home: &Path) -> Self {
+        Self::new(home, usb_guard::current_usb_codex_root())
+    }
+
+    fn picker_ids(&self) -> Option<Vec<String>> {
+        // Visible API models from the shipped CLI's offline `debug models`.
+        // Exact version matches only. Other releases use their own verified CLI.
+        let newer = match self.version.as_deref() {
+            Some("26.1111.21308") => false,
+            Some("26.1117.31558" | "26.1117.41037" | "26.1120.50957") => true,
+            _ => {
+                let prepared = PREPARED_NATIVE_CATALOG.lock().unwrap_or_else(|e| e.into_inner());
+                let (_, catalog) = prepared.as_ref().filter(|(source, _)| source == self)?;
+                return Some(visible_native_ids(catalog));
+            }
+        };
+        let mut ids = Vec::new();
+        if newer { ids.extend(["gpt-6.2-sol", "gpt-6.2-astra"]); }
+        ids.extend(["gpt-6-astra", "gpt-6.1-sol", "gpt-6.1-terra", "gpt-6-sol", "gpt-6-luna",
+            "gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna", "gpt-5.5"]);
+        Some(ids.into_iter().map(str::to_owned).collect())
+    }
+}
+
 fn catalog_state_for_home(home: &Path) -> Result<NativeModelCatalogActionReport, AppError> {
+    catalog_state_for_install(home, usb_guard::current_usb_codex_root)
+}
+
+fn catalog_state_for_install(home: &Path, install_root: impl Fn() -> Option<PathBuf>) -> Result<NativeModelCatalogActionReport, AppError> {
+    let mut missing = None;
+    let state = read_catalog_state(home, || {
+        let source = NativeCatalogSource::new(home, install_root());
+        let ids = source.picker_ids();
+        if ids.is_none() && source.installation.as_ref().is_some_and(|root| root.join("resources/codex.exe").is_file()) {
+            missing = Some(source);
+        }
+        ids
+    })?;
+    #[cfg(windows)]
+    if let Some(source) = missing {
+        // Only an unindexed version takes this path, outside the configuration lock.
+        let seed = model_native_probe::native_default_catalog(&uuid::Uuid::new_v4().to_string(),
+            &AtomicBool::new(false), Instant::now() + Duration::from_secs(120))
+            .map_err(|e| engine(format!("读取 Codex 原生模型目录失败（{}）", e.code())))?;
+        if source != NativeCatalogSource::new(home, install_root()) {
+            return Err(engine("读取期间 Codex 版本已更改，请刷新模型列表"));
+        }
+        let ids = visible_native_ids(&seed);
+        *PREPARED_NATIVE_CATALOG.lock().unwrap_or_else(|e| e.into_inner()) = Some((source, seed));
+        // A managed catalog may have been added while the CLI was running.
+        return read_catalog_state(home, || Some(ids));
+    }
+    Ok(state)
+}
+
+fn read_catalog_state(home: &Path, native_ids: impl FnOnce() -> Option<Vec<String>>) -> Result<NativeModelCatalogActionReport, AppError> {
     let _files = FILE_LOCK.lock().unwrap_or_else(|error| error.into_inner());
     let config = config_path_for(home);
     let catalog = catalog_path_for(home);
@@ -1237,11 +1318,7 @@ fn catalog_state_for_home(home: &Path) -> Result<NativeModelCatalogActionReport,
         // it. Reset intentionally leaves detached files in place so an
         // external config writer or a preserved config backup can never be
         // left pointing at a path that this process deleted.
-        let prepared = PREPARED_NATIVE_CATALOG.lock().unwrap_or_else(|e| e.into_inner());
-        let ids = match prepared.as_ref().filter(|(path, _)| path == home) {
-            Some((_, seed)) => catalog_model_ids(seed)?,
-            None => current.iter().cloned().collect(),
-        };
+        let ids = native_ids().unwrap_or_else(|| current.iter().cloned().collect());
         return Ok(report(ids, "当前没有启用由管理器添加的上游模型，使用原生模型目录"));
     }
     let catalog_bytes = read_optional(&catalog)?;
@@ -1250,13 +1327,18 @@ fn catalog_state_for_home(home: &Path) -> Result<NativeModelCatalogActionReport,
     };
     let value: Value =
         serde_json::from_slice(bytes.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(&bytes)).map_err(|_| engine("本地模型目录格式无效；已保留原文件"))?;
-    let ids = catalog_model_ids(&value)?;
+    let ids = catalog_model_ids(&value)?.into_iter().zip(value["models"].as_array().unwrap())
+        .filter_map(|(id, row)| (row["visibility"] != "hide").then_some(id)).collect();
     Ok(report(ids, "已读取当前启用的上游模型目录"))
 }
 
 fn catalog_state() -> Result<NativeModelCatalogActionReport, AppError> {
     let home = codex_home_dir().ok_or_else(|| engine("无法确定 Codex 用户目录"))?;
     let mut report = catalog_state_for_home(&home)?;
+    if !report.model_ids.iter().any(|id| id == ASTRA) && usb_guard::current_usb_codex_root().is_some() {
+        preflight_usb_catalog()?;
+        report = catalog_state_for_home(&home)?;
+    }
     if let Some(binding) = usb_guard::authorized_account_binding().ok().flatten() {
         if let Ok(base) = provider_base(&binding.ccswitch.provider_id) {
             report.connection_fingerprint = Some(crate::app::gateway_model_probe::binding_digest(
@@ -1334,7 +1416,7 @@ where
     V: Fn(&[u8]) -> Result<(), AppError>,
 {
     let normalized = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
-    if normalized.len() > BODY_LIMIT {
+    if normalized.len() > CATALOG_LIMIT {
         return Err(engine("模型目录超过本地大小限制"));
     }
     let mut value: Value =
@@ -1357,23 +1439,106 @@ where
     Ok((normalized, ids))
 }
 
-fn with_bundled_terra(bytes: Vec<u8>) -> Result<Vec<u8>, AppError> {
+// Generated by tools/build-usb-astra-seed.py from offline vendor CLI output.
+// The original 50957 rows include hidden review models as well as visible ones.
+fn bundled_rows(name: &str) -> Result<Value, AppError> {
+    let data = include_bytes!("bundled_astra.zip");
+    let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data.as_slice()))
+        .map_err(|_| engine("无法读取随包模型目录"))?;
+    let entry = zip
+        .by_name(name)
+        .map_err(|_| engine("随包模型目录不完整"))?;
+    serde_json::from_reader(entry).map_err(|_| engine("随包模型条目无效"))
+}
+
+fn seed_astra(
+    home: &Path,
+    root: &Path,
+    config_bytes: &[u8],
+    mark: impl Fn() -> Result<(), AppError>,
+) -> Result<bool, AppError> {
+    let text = std::str::from_utf8(config_bytes).map_err(|_| engine("Codex 配置不是 UTF-8"))?;
+    if has_unmanaged_catalog_key(text)
+        || NativeCatalogSource::new(home, Some(root.to_owned()))
+            .version
+            .as_deref()
+            != Some("26.1120.50957")
+    {
+        return Ok(false);
+    }
+    ensure_reset_not_pending(home)?;
+    let config = config_path_for(home);
+    let catalog = catalog_path_for(home);
+    let original = read_optional(&catalog)?;
+    // A detached custom catalog must never be reactivated. Reset leaves an empty file.
+    let mut seed = empty_native_catalog();
+    seed["models"] = bundled_rows("50957.json")?;
+    let rows = seed["models"]
+        .as_array_mut()
+        .ok_or_else(|| engine("Codex 原生模型列表无效"))?;
+    rows.push(bundled_rows("astra.json")?);
+    if let Some(bytes) = &original {
+        // Also allow resuming after power loss between the two writes.
+        let Ok(value) = serde_json::from_slice::<Value>(bytes) else {
+            return Ok(false);
+        };
+        if !catalog_model_ids(&value)
+            .is_ok_and(|ids| ids.is_empty() || value["models"] == seed["models"])
+        {
+            return Ok(false);
+        }
+    }
+    let raw = serde_json::to_vec(&seed).map_err(|_| engine("模型目录序列化失败"))?;
+    let merged = merged_config(text, &catalog)?;
+    let unchanged = || {
+        if read_optional(&config)?.as_deref() != Some(config_bytes) {
+            return Err(engine("Codex 配置已变化，请重试"));
+        }
+        Ok(())
+    };
+    unchanged()?;
+    if read_optional(&catalog)? != original {
+        return Err(engine("模型目录已变化，请重试"));
+    }
+    mark()?;
+    atomic_file::write_atomic_preserving_backup(&catalog, &raw)
+        .map_err(|_| engine("未能写入默认模型目录"))?;
+    let result = unchanged().and_then(|_| {
+        atomic_file::write_atomic_preserving_backup(&config, merged.as_bytes())
+            .map_err(|_| engine("未能启用默认模型目录"))
+    });
+    if result.is_err() && read_optional(&catalog)?.as_deref() == Some(raw.as_slice()) {
+        if let Some(bytes) = original {
+            let _ = atomic_file::write_atomic_preserving_backup(&catalog, &bytes);
+        } else {
+            let _ = fs::remove_file(&catalog);
+        }
+    }
+    result.map(|_| true)
+}
+
+fn with_bundled_defaults(bytes: Vec<u8>, include_astra: bool) -> Result<Vec<u8>, AppError> {
     let mut value: Value =
         serde_json::from_slice(&bytes).map_err(|_| engine("管理器模型目录不是有效 JSON"))?;
     let ids = catalog_model_ids(&value)?;
-    if ids.iter().any(|id| id == "gpt-6.1-terra") {
+    let terra_missing = !ids.iter().any(|id| id == "gpt-6.1-terra");
+    let astra_missing = include_astra && !ids.iter().any(|id| id == ASTRA);
+    if !terra_missing && !astra_missing {
         return Ok(bytes);
     }
     // model_catalog_json replaces Codex's built-in list. An older manager-owned
     // snapshot would otherwise hide Terra even after the runtime is upgraded.
     // Keep existing entries (including deliberate overrides) and user selection.
-    let terra: Value = serde_json::from_str(include_str!("bundled_gpt_6_1_terra.json"))
-        .map_err(|_| engine("随包 Terra 模型条目无效；原模型目录已保留"))?;
-    value["models"].as_array_mut().unwrap().push(terra);
+    let rows = value["models"].as_array_mut().unwrap();
+    if terra_missing {
+        rows.push(serde_json::from_str(include_str!("bundled_gpt_6_1_terra.json"))
+            .map_err(|_| engine("随包 Terra 模型条目无效；原模型目录已保留"))?);
+    }
+    if astra_missing { rows.push(bundled_rows("astra.json")?); }
     catalog_model_ids(&value)?;
     let normalized =
         serde_json::to_vec_pretty(&value).map_err(|_| engine("模型目录迁移失败；原文件已保留"))?;
-    if normalized.len() > BODY_LIMIT {
+    if normalized.len() > CATALOG_LIMIT {
         return Err(engine("模型目录超过本地大小限制"));
     }
     Ok(normalized)
@@ -1539,6 +1704,7 @@ where
         home,
         validate_catalog,
         mark_reload,
+        usb_guard::current_usb_codex_root().as_deref(),
         model_selection_client::lock_configuration,
     )
 }
@@ -1547,6 +1713,7 @@ fn preflight_managed_catalog_at_home_with_reload_and_lock<V, M, L>(
     home: &Path,
     validate_catalog: V,
     mark_reload: M,
+    usb_root: Option<&Path>,
     acquire_configuration_lock: L,
 ) -> Result<bool, AppError>
 where
@@ -1565,7 +1732,10 @@ where
     let config_text = std::str::from_utf8(&config_bytes)
         .map_err(|_| engine("Codex 配置不是 UTF-8；未修改模型目录"))?;
     if !config_text.contains(CONFIG_BEGIN) && !config_text.contains(CONFIG_END) {
-        return Ok(false);
+        return match usb_root {
+            Some(root) => seed_astra(home, root, &config_bytes, mark_reload),
+            None => Ok(false),
+        };
     }
     let (_, managed) = cleaned_config_without_external_catalog(config_text, &config)?;
     if !managed {
@@ -1582,10 +1752,16 @@ where
         .as_deref()
         .and_then(|bytes| validated_catalog_candidate(bytes, &validate_catalog).ok());
 
-    if let Some((normalized, _)) = current_valid {
+    if let Some((normalized, ids)) = current_valid {
         // A failed addition is not corruption: never restore an older backup
         // over a valid current catalogue merely because this addition failed.
-        let normalized = with_bundled_terra(normalized)?;
+        let normalized = if ids.iter().any(|id| id == "gpt-6.1-terra")
+            && (usb_root.is_none() || ids.iter().any(|id| id == ASTRA))
+        {
+            normalized
+        } else {
+            with_bundled_defaults(normalized, usb_root.is_some())?
+        };
         ensure_managed_config_unchanged(&config, &config_snapshot)?;
         if read_optional(&catalog)? != current_snapshot {
             return Err(engine("模型目录在校验期间发生变化；请重新点击启动"));
@@ -1623,7 +1799,7 @@ where
         .map_err(|_| {
             engine("当前模型目录和备份均未通过本地目录校验；未修改文件，请复位模型目录")
         })?;
-    let normalized_backup = with_bundled_terra(normalized_backup)?;
+    let normalized_backup = with_bundled_defaults(normalized_backup, usb_root.is_some())?;
     if read_optional(&catalog)? != current_snapshot
         || read_optional(&catalog_backup)? != backup_snapshot
     {
@@ -1693,7 +1869,7 @@ fn prepare_model_add(
     let catalog_bytes = read_optional(&catalog)?;
     let needs_seed = match catalog_bytes.as_deref() {
         Some(bytes) => {
-            if bytes.len() > BODY_LIMIT {
+            if bytes.len() > CATALOG_LIMIT {
                 return Err(engine("本地模型目录超过大小限制；未发送思考档位探测"));
             }
             let bytes = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(bytes);
@@ -1759,12 +1935,13 @@ fn prepare_model_add(
     if !needs_seed {
         return Ok(action_report("ready", Vec::new(), "模型目录已就绪"));
     }
-    if let Some((prepared_home, seed)) = PREPARED_NATIVE_CATALOG
+    let source = NativeCatalogSource::current(&home);
+    if let Some((prepared_source, seed)) = PREPARED_NATIVE_CATALOG
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .as_ref()
     {
-        if prepared_home == &home {
+        if prepared_source == &source {
             return Ok(action_report(
                 "ready",
                 catalog_model_ids(seed)?,
@@ -1793,7 +1970,8 @@ fn prepare_model_add(
         let _process_lock = model_selection_client::lock_configuration()
             .map_err(|_| AppError::Busy("Codex 配置操作正在进行；未发送思考档位探测".into()))?;
         ensure_reset_not_pending(&home)?;
-        if read_optional(&config)? != config_snapshot
+        if source != NativeCatalogSource::current(&home)
+            || read_optional(&config)? != config_snapshot
             || read_optional(&config_backup)? != config_backup_snapshot
             || read_optional(&catalog)? != catalog_bytes
             || read_optional(&catalog_backup)? != catalog_backup_snapshot
@@ -1804,7 +1982,7 @@ fn prepare_model_add(
         }
         *PREPARED_NATIVE_CATALOG
             .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some((home, seed));
+            .unwrap_or_else(|error| error.into_inner()) = Some((source, seed));
         return Ok(action_report("ready", ids, "Codex 默认模型目录已准备"));
     }
     #[cfg(not(windows))]
@@ -1817,11 +1995,12 @@ fn prepare_model_add(
 }
 
 fn prepared_native_catalog(home: &Path) -> Result<Value, AppError> {
+    let source = NativeCatalogSource::current(home);
     PREPARED_NATIVE_CATALOG
         .lock()
         .unwrap_or_else(|error| error.into_inner())
         .as_ref()
-        .filter(|(prepared_home, _)| prepared_home == home)
+        .filter(|(prepared_source, _)| prepared_source == &source)
         .map(|(_, catalog)| catalog.clone())
         .ok_or_else(|| engine("本地目录未在上游探测前准备；未执行添加"))
 }
@@ -2093,7 +2272,7 @@ where
     let resulting_ids = catalog_model_ids(&catalog_value)?;
     let catalog_bytes =
         serde_json::to_vec_pretty(&catalog_value).map_err(|_| engine("模型目录序列化失败"))?;
-    if catalog_bytes.len() > BODY_LIMIT {
+    if catalog_bytes.len() > CATALOG_LIMIT {
         return Err(engine("模型目录超过本地大小限制"));
     }
     if catalog_bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
@@ -2281,21 +2460,26 @@ fn write_model(table: &mut dyn toml_edit::TableLike, value: Option<&str>) {
 }
 
 fn set_model_default_at(home: &Path, id: &str, mark_restart: impl Fn() -> Result<(), AppError>) -> Result<(), AppError> {
+    set_model_default_for_install(home, id, || NativeCatalogSource::current(home).picker_ids(), mark_restart)
+}
+
+fn set_model_default_for_install(home: &Path, id: &str, native_ids: impl FnOnce() -> Option<Vec<String>>, mark_restart: impl Fn() -> Result<(), AppError>) -> Result<(), AppError> {
     let _files = FILE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let _process = model_selection_client::lock_configuration().map_err(|_| engine("Codex 配置正在修改"))?;
     ensure_reset_not_pending(home)?;
     let config = config_path_for(home);
     let text = fs::read_to_string(&config).map_err(|_| engine("Codex 配置无法读取"))?;
-    let (_, managed) = cleaned_config_without_external_catalog(&text, &config)?;
+    let (cleaned, managed) = cleaned_config_without_external_catalog(&text, &config)?;
     let ids = if managed {
         let catalog: Value = serde_json::from_slice(&read_optional(&catalog_path_for(home))?.unwrap_or_default()).map_err(|_| engine("目录无法解析"))?;
         catalog_model_ids(&catalog)?
     } else {
-        let seed = PREPARED_NATIVE_CATALOG.lock().unwrap_or_else(|e| e.into_inner());
-        catalog_model_ids(&seed.as_ref().filter(|(path, _)| path == home).ok_or_else(|| engine("请先读取本端原生模型目录"))?.1)?
+        native_ids().ok_or_else(|| engine("请先读取本端原生模型目录"))?
     };
     if !ids.iter().any(|s| s == id) { return Err(engine("该模型尚未加入 Codex")); }
-    let (mut doc, scope) = preference_scope(&text)?;
+    // The END marker is parsed as trivia on the next key. Edit only the user table
+    // so changing or adding its first key cannot move it into the catalog block.
+    let (mut doc, scope) = preference_scope(&cleaned)?;
     let inherited = doc.get("model").and_then(|v| v.as_str()).map(str::to_owned);
     let table = preference_table(&mut doc, &scope);
     let old = table.get("model").and_then(|v| v.as_str()).map(str::to_owned);
@@ -2316,8 +2500,9 @@ fn set_model_default_at(home: &Path, id: &str, mark_restart: impl Fn() -> Result
         atomic_file::write_atomic_preserving_backup(&home.join(DEFAULTS_FILE), &receipt).map_err(|_| engine("无法保存默认模型归属"))
     };
     if read_optional(&config)?.as_deref() != Some(text.as_bytes()) { return Err(engine("配置已更改，请重试")); }
+    let next = if managed { merged_config(&doc.to_string(), &catalog_path_for(home))? } else { doc.to_string() };
     save_preference(&saved)?;
-    atomic_file::write_atomic_preserving_backup(&config, doc.to_string().as_bytes()).map_err(|_| engine("无法保存 Codex 默认模型"))?;
+    atomic_file::write_atomic_preserving_backup(&config, next.as_bytes()).map_err(|_| engine("无法保存 Codex 默认模型"))?;
     if saved.get_mut(&scope).and_then(|s| s.previous.take()).is_some() { save_preference(&saved)?; }
     mark_restart()
 }
@@ -2328,7 +2513,12 @@ fn reset_owned_catalog() -> Result<NativeModelCatalogActionReport, AppError> {
         .unwrap_or_else(|error| error.into_inner()) = None;
     activation::invalidate_live();
     let home = codex_home_dir().ok_or_else(|| engine("无法确定 Codex 用户目录"))?;
-    reset_owned_catalog_at(&home, mark_restart_required)
+    let mut result = reset_owned_catalog_at(&home, mark_restart_required)?;
+    if usb_guard::current_usb_codex_root().is_some() && ensure_reset_not_pending(&home).is_ok() {
+        preflight_usb_catalog()?;
+        result.model_ids = catalog_state_for_home(&home)?.model_ids;
+    }
+    Ok(result)
 }
 
 fn reset_owned_catalog_at<M>(
@@ -2776,16 +2966,20 @@ fn regular_or_absent(path: &Path) -> Result<(), AppError> {
 }
 fn read_optional(path: &Path) -> Result<Option<Vec<u8>>, AppError> {
     regular_or_absent(path)?;
-    if fs::metadata(path).is_ok_and(|m| m.len() > BODY_LIMIT as u64) {
+    let limit = match path.file_name().and_then(|n| n.to_str()) {
+        Some(CATALOG_FILE_NAME | "codex-usb-native-model-catalog.json.bak") => CATALOG_LIMIT,
+        _ => BODY_LIMIT,
+    };
+    if fs::metadata(path).is_ok_and(|m| m.len() > limit as u64) {
         return Err(engine("模型配置文件超过大小限制"));
     }
     match fs::File::open(path) {
         Ok(file) => {
             let mut bytes = Vec::new();
-            file.take((BODY_LIMIT + 1) as u64)
+            file.take((limit + 1) as u64)
                 .read_to_end(&mut bytes)
                 .map_err(|_| engine("无法读取模型配置文件"))?;
-            if bytes.len() > BODY_LIMIT {
+            if bytes.len() > limit {
                 return Err(engine("模型配置文件超过大小限制"));
             }
             Ok(Some(bytes))
@@ -4403,6 +4597,7 @@ mod tests {
             home.path(),
             |_| Ok(()),
             || Ok(()),
+            None,
             move || {
                 model_selection_client::lock_configuration_observing_wait(&mutex_for_lock, || {
                     if !observed_by_lock.swap(true, Ordering::AcqRel) {
@@ -4463,6 +4658,134 @@ mod tests {
             ]
         });
         std::fs::write(&catalog, serde_json::to_vec(&concurrent_catalog).unwrap()).unwrap();
+    }
+
+    #[test]
+    fn astra_usb_fresh_migrate_reset_and_preserve_selection() {
+        let home = CatalogTempHome::new();
+        let dir = home.path();
+        let install = dir.join("codex");
+        fs::create_dir_all(install.join("resources")).unwrap();
+        fs::write(
+            install.join("resources/owl-app.ini"),
+            "AppVersion=26.1120.50957\n",
+        )
+        .unwrap();
+        let config = config_path_for(dir);
+        let catalog = catalog_path_for(dir);
+        let original = "model = 'gpt-6.2-sol'\n[mcp_servers.existing]\ncommand = 'keep'\n";
+        let prepare = || {
+            preflight_managed_catalog_at_home_with_reload_and_lock(
+                dir,
+                |_| Ok(()),
+                || Ok(()),
+                Some(&install),
+                model_selection_client::lock_configuration,
+            )
+            .unwrap()
+        };
+        fs::write(&config, "model_catalog_json='external.json'").unwrap();
+        assert!(!prepare());
+        assert!(!catalog.exists());
+        fs::write(&config, original).unwrap();
+        assert!(prepare());
+        let before = fs::read(&catalog).unwrap();
+        let value: Value = serde_json::from_slice(&before).unwrap();
+        let ids = visible_native_ids(&value);
+        assert_eq!(ids.len(), 12);
+        assert_eq!(ids.iter().filter(|id| *id == ASTRA).count(), 1);
+        assert!(fs::read_to_string(&config)
+            .unwrap()
+            .contains(original.trim()));
+        assert!(prepare());
+        assert!(fs::read(&catalog).unwrap() == before);
+        assert_eq!(catalog_state_for_home(dir).unwrap().model_ids, ids);
+        fs::write(&config, original).unwrap();
+        assert!(prepare()); // interruption after the catalog was written
+        assert_eq!(
+            catalog_state_for_home(dir)
+                .unwrap()
+                .default_model
+                .as_deref(),
+            Some("gpt-6.2-sol")
+        );
+        add_tested_model_files(
+            dir,
+            "vendor/manual",
+            None,
+            &AtomicBool::new(false),
+            || Ok(true),
+            || {},
+            || Ok(()),
+        )
+        .unwrap();
+        assert!(prepare());
+        assert!(catalog_state_for_home(dir)
+            .unwrap()
+            .model_ids
+            .iter()
+            .any(|id| id == "vendor/manual"));
+        set_model_default_at(dir, ASTRA, || Ok(())).unwrap();
+        assert_eq!(
+            catalog_state_for_home(dir)
+                .unwrap()
+                .default_model
+                .as_deref(),
+            Some(ASTRA)
+        );
+        let mut custom: Value = serde_json::from_slice(&fixture_catalog("vendor/manual")).unwrap();
+        let custom_row = custom["models"][0].clone();
+        fs::write(&catalog, serde_json::to_vec(&custom).unwrap()).unwrap();
+        assert!(prepare());
+        custom = serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap();
+        assert_eq!(custom["models"][0], custom_row);
+        assert!(catalog_model_ids(&custom)
+            .unwrap()
+            .iter()
+            .any(|s| s == ASTRA));
+        reset_owned_catalog_at(dir, || Ok(())).unwrap();
+        assert!(prepare());
+        assert_eq!(
+            visible_native_ids(&serde_json::from_slice(&fs::read(&catalog).unwrap()).unwrap()),
+            ids
+        );
+    }
+
+    #[test]
+    #[ignore = "needs offline bundled CLI in an isolated directory"]
+    fn astra_cli_readback() {
+        let home = CatalogTempHome::new();
+        let dir = home.path();
+        let root = dir.join("app");
+        fs::create_dir_all(root.join("resources")).unwrap();
+        fs::write(
+            root.join("resources/owl-app.ini"),
+            "AppVersion=26.1120.50957",
+        )
+        .unwrap();
+        let text = b"model = 'gpt-6.2-sol'\n";
+        fs::write(config_path_for(dir), text).unwrap();
+        seed_astra(dir, &root, text, || Ok(())).unwrap();
+        set_model_default_at(dir, ASTRA, || Ok(())).unwrap();
+        if let Some(out) = std::env::var_os("ASTRA_QA_DIR") {
+            fs::copy(
+                catalog_path_for(dir),
+                Path::new(&out).join(CATALOG_FILE_NAME),
+            )
+            .unwrap();
+        }
+        let output = std::process::Command::new(std::env::var_os("ASTRA_CLI").unwrap())
+            .current_dir(dir)
+            .env("CODEX_HOME", dir)
+            .args(["debug", "models"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let result: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let ids = visible_native_ids(&result);
+        assert!(ids.iter().any(|s| s == ASTRA));
+        assert_eq!(ids.len(), 12);
+        println!("50957 visible: {}", ids.join(", "));
     }
 
     fn managed_catalog_config(home: &Path) -> Vec<u8> {
@@ -4608,9 +4931,9 @@ mod tests {
         let catalog = catalog_path_for(home.path());
         std::fs::write(&config, managed_catalog_config(home.path())).unwrap();
         let mut value: Value = serde_json::from_slice(&fixture_catalog("vendor/current")).unwrap();
-        value["models"][0]["base_instructions"] = json!("x".repeat(BODY_LIMIT - 4096));
+        value["models"][0]["base_instructions"] = json!("x".repeat(CATALOG_LIMIT - 4096));
         let current = serde_json::to_vec(&value).unwrap();
-        assert!(current.len() < BODY_LIMIT);
+        assert!(current.len() < CATALOG_LIMIT);
         let old = fixture_catalog("vendor/older");
         std::fs::write(&catalog, &current).unwrap();
         std::fs::write(atomic_file::backup_path(&catalog), &old).unwrap();
@@ -5081,7 +5404,7 @@ mod tests {
         with_bom.extend_from_slice(&good);
         std::fs::write(&catalog, &with_bom).unwrap();
 
-        let expected = with_bundled_terra(good.clone()).unwrap();
+        let expected = with_bundled_defaults(good.clone(), false).unwrap();
         let validated = preflight_managed_catalog_at_home(home.path(), |bytes| {
             assert_eq!(bytes, good.as_slice());
             Ok(())
@@ -5165,7 +5488,7 @@ mod tests {
         })
         .unwrap();
 
-        let expected = with_bundled_terra(good.clone()).unwrap();
+        let expected = with_bundled_defaults(good.clone(), false).unwrap();
         assert_eq!(std::fs::read(&catalog).unwrap(), expected);
         assert_eq!(std::fs::read(&backup).unwrap(), good);
     }
@@ -5186,7 +5509,7 @@ mod tests {
 
         preflight_managed_catalog_at_home(home.path(), |_| Ok(())).unwrap();
 
-        let expected = with_bundled_terra(good.clone()).unwrap();
+        let expected = with_bundled_defaults(good.clone(), false).unwrap();
         assert_eq!(std::fs::read(&catalog).unwrap(), expected);
         assert_eq!(std::fs::read(&backup).unwrap(), unowned_backup);
     }
@@ -5747,9 +6070,10 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let detached_state = catalog_state_for_home(home.path()).unwrap();
+        let detached_state = read_catalog_state(home.path(), || Some(vec!["native-test".into()])).unwrap();
         assert_eq!(detached_state.status, "ok");
-        assert!(detached_state.model_ids.is_empty());
+        assert_eq!(detached_state.model_ids, ["native-test"]);
+        assert_eq!(detached_state.default_model.as_deref(), Some("keep-me"));
 
         let cancelled = AtomicBool::new(false);
         add_tested_model_files(
@@ -5960,6 +6284,60 @@ mod tests {
         assert!(result.is_err());
         assert_eq!(std::fs::read(&config).unwrap(), original_config);
         assert_eq!(std::fs::read(&catalog).unwrap(), empty);
+    }
+
+    #[test]
+    fn cold_native_picker_uses_installed_version_and_preserves_manual_additions() {
+        let home = CatalogTempHome::new();
+        let dir = home.path();
+        let config = config_path_for(dir);
+        let original = "model = 'gpt-6-astra'\n";
+        fs::write(&config, original).unwrap();
+        let install = dir.join("app");
+        fs::create_dir_all(install.join("resources")).unwrap();
+        let ini = install.join("resources/owl-app.ini");
+        let state = || catalog_state_for_install(dir, || Some(install.clone())).unwrap();
+        for (version, count) in [("26.1111.21308", 9), ("26.1117.31558", 11),
+                                 ("26.1117.41037", 11), ("26.1120.50957", 11)] {
+            fs::write(&ini, format!("[Owl]\r\nAppVersion={version}\r\n")).unwrap();
+            let first = state();
+            assert_eq!(first.default_model.as_deref(), Some("gpt-6-astra"));
+            assert_eq!(first.model_ids.len(), count);
+            assert!(first.model_ids.iter().any(|id| id == "gpt-6.1-terra"));
+            assert_eq!(first.model_ids.iter().any(|id| id == "gpt-6.2-astra"), count == 11);
+            assert!(!first.model_ids.iter().any(|id| id == "gemini-4-neon" || id == "codex-auto-review"));
+            assert_eq!(state(), first);
+        }
+        assert_eq!(fs::read_to_string(&config).unwrap(), original);
+        let picker = || NativeCatalogSource::new(dir, Some(install.clone())).picker_ids();
+        assert!(set_model_default_for_install(dir, "gemini-4-neon", picker, || Ok(())).is_err());
+        set_model_default_for_install(dir, "gpt-6.2-astra", picker, || Ok(())).unwrap();
+        assert_eq!(state().default_model.as_deref(), Some("gpt-6.2-astra"));
+        assert!(!catalog_path_for(dir).exists());
+        fs::write(&ini, "AppVersion=26.9999.1").unwrap();
+        assert!(picker().is_none());
+        fs::write(&config, managed_catalog_config(dir)).unwrap();
+        fs::write(catalog_path_for(dir), fixture_catalog("gemini-4-neon")).unwrap();
+        let manual = catalog_state_for_install(dir, || panic!("managed catalog must not consult runtime")).unwrap();
+        assert_eq!(manual.model_ids, ["gemini-4-neon"]);
+    }
+
+    #[test]
+    #[ignore = "release QA compares against the actual bundled CLI debug models output"]
+    fn native_picker_matches_installed_cli() {
+        let root = PathBuf::from(std::env::var_os("USB_PICKER_QA_INSTALL").unwrap());
+        let fixture: Value = serde_json::from_slice(&fs::read(std::env::var_os("USB_PICKER_QA_MODELS").unwrap()).unwrap()).unwrap();
+        let home = CatalogTempHome::new();
+        fs::write(config_path_for(home.path()), "model = 'gpt-6-astra'").unwrap();
+        let source = NativeCatalogSource::new(home.path(), Some(root.clone()));
+        let expected = visible_native_ids(&fixture);
+        assert!(!expected.is_empty());
+        assert_eq!(source.picker_ids().unwrap(), expected);
+        let state = catalog_state_for_install(home.path(), || Some(root.clone())).unwrap();
+        assert_eq!(state.model_ids, expected);
+        if let Some(out) = std::env::var_os("USB_PICKER_QA_STATE") {
+            fs::write(out, serde_json::to_vec(&state).unwrap()).unwrap();
+        }
     }
 
     #[test]
