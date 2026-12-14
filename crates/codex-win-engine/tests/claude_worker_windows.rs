@@ -26,8 +26,7 @@ fn packaged_claude_worker_returns_its_own_exit_code() {
     let dir = std::env::temp_dir().join(format!("Claude worker 测试 {}", uuid::Uuid::new_v4()));
     fs::create_dir(&dir).unwrap();
     let script = dir.join("claude-desktop-worker.ps1");
-    let worker = concat!("\u{feff}", include_str!("../../../src-tauri/src/app/claude_update.ps1"),
-        "\n", include_str!("../../../src-tauri/src/app/claude_desktop.ps1")).replace("\r\n", "\n");
+    let worker = concat!("\u{feff}", include_str!("../../../src-tauri/src/app/claude_desktop.ps1")).replace("\r\n", "\n");
     fs::write(&script, worker).unwrap();
     use std::os::windows::fs::OpenOptionsExt;
     let locked = fs::OpenOptions::new().read(true).share_mode(1).open(&script).unwrap();
@@ -37,7 +36,8 @@ fn packaged_claude_worker_returns_its_own_exit_code() {
     assert!(exe.to_string_lossy().encode_utf16().count() + bootstrap.encode_utf16().count() + 100 < 1024);
     let action_env = [
         ("CAM_CLAUDE_MEDIA".into(), dir.clone().into_os_string()),
-        ("CAM_CLAUDE_ACTION".into(), "prepare".into()),
+        ("CAM_CLAUDE_ACTION".into(), "capabilities".into()),
+        ("LOCALAPPDATA".into(), dir.clone().into_os_string()),
         ("CAM_CLAUDE_ID".into(), "test-binding".into()),
         ("CAM_CLAUDE_PIPE".into(), "test-pipe".into()),
         ("CAM_CLAUDE_CODEX_HOME".into(), dir.clone().into_os_string()),
@@ -53,22 +53,25 @@ fn packaged_claude_worker_returns_its_own_exit_code() {
         let args: Vec<_> = args.into_iter().map(OsString::from).collect();
         run_as_desktop_user(&exe, &args, &action_env)
     };
-    // The fixture has no MSIX. Reaching 22 proves the actual worker ran;
+    // The fixture has no connection record. Reaching 28 proves the actual worker ran;
     // a generic PowerShell success or a rejected launch cannot pass.
     // Set RemoteSigned for this fixture, independent of the test user's defaults.
-    let old_inline = concat!(include_str!("../../../src-tauri/src/app/claude_update.ps1"), "\n",
-        include_str!("../../../src-tauri/src/app/claude_desktop.ps1"));
-    let old = invoke(old_inline, None);
     let ambient = invoke(bootstrap, None);
-    println!("Prior inline setup: {old:?}. Packaged worker under actual policy: {ambient:?}.");
-    let missing_media = invoke(bootstrap, Some("RemoteSigned"));
+    let missing_record = invoke(bootstrap, Some("RemoteSigned"));
     let restricted = invoke(bootstrap, Some("Restricted"));
+    let all_signed = invoke(bootstrap, Some("AllSigned"));
     drop(locked);
+    let mut zone = script.as_os_str().to_owned();
+    zone.push(":Zone.Identifier");
+    fs::write(&zone, b"[ZoneTransfer]\r\nZoneId=3\r\n").unwrap();
+    let marked = invoke(bootstrap, Some("RemoteSigned"));
     fs::remove_file(script).unwrap();
     fs::remove_dir(dir).unwrap();
-    assert_eq!(missing_media.unwrap(), 22);
-    assert_eq!(restricted.unwrap(), 39);
+    assert_eq!(missing_record.unwrap(), 28);
+    assert_eq!(restricted.unwrap(), 56);
+    assert_eq!(all_signed.unwrap(), 57);
+    assert_eq!(marked.unwrap(), 58);
     // A configured policy can reject the file. Accept only a real worker
     // status or the explicit policy-denial result for the ambient-policy case.
-    assert!(matches!(ambient.unwrap(), 22 | 39));
+    assert!(matches!(ambient.unwrap(), 28 | 39 | 56..=58));
 }

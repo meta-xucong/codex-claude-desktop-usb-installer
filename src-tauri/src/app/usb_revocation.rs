@@ -748,9 +748,6 @@ pub fn local_snapshot(
         license,
         fingerprint,
     );
-    let had_verified_revoked_history = previous
-        .as_ref()
-        .is_some_and(|state| has_verified_revoked_history(state, license, fingerprint));
     let highest_verified_revoked_version = previous.as_ref().and_then(|state| {
         state
             .receipts
@@ -763,6 +760,8 @@ pub fn local_snapshot(
             })
             .max()
     });
+    let had_verified_revoked_history = highest_verified_revoked_version.is_some()
+        && codex_usb_license::fingerprints_match(&license.fingerprint, fingerprint);
     let decision = resolution.map(|(state, conflict)| {
         if conflict {
             Decision::StatusConflict {

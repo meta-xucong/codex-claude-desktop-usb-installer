@@ -18,7 +18,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter};
 
 use crate::errors::AppError;
 
@@ -1601,9 +1601,9 @@ pub fn install_product_design_plugin(app: &AppHandle) -> Result<u32, AppError> {
         ));
     }
     let codex_home = crate::app::usb_guard::local_data_paths()?.codex_home;
-    let executable = std::env::current_exe()
+    let executable = crate::app::usb_manager_update::resource_exe()
         .map_err(|error| AppError::Internal(format!("无法确定安装器路径: {error}")))?;
-    let resource_dir = app.path().resource_dir().ok();
+    let resource_dir = crate::app::usb_manager_update::resource_dir(app).ok();
     let Some(pack_root) = find_pack(&executable, resource_dir.as_deref()) else {
         return Err(AppError::Engine(
             "未找到 U 盘安装包内的离线 Product Design 插件".to_string(),
@@ -1678,7 +1678,7 @@ pub fn install_product_design_plugin(app: &AppHandle) -> Result<u32, AppError> {
 
 /// Core launch requirements only; optional/network readiness is not a launch gate.
 pub(crate) fn host_core_ready(home: &Path, config: &toml::Value) -> Result<bool, AppError> {
-    let executable = std::env::current_exe().map_err(|e| AppError::Internal(e.to_string()))?;
+    let executable = crate::app::usb_manager_update::resource_exe().map_err(|e| AppError::Internal(e.to_string()))?;
     let Some(source) = find_pack(&executable, None) else { return Ok(false) };
     let version = pack_version(&source)?;
     let Some(bytes) = crate::app::usb_host::read_optional(&readiness_path(home))? else { return Ok(false) };
@@ -1939,9 +1939,9 @@ pub fn status(app: &AppHandle, include_connections: bool) -> Result<CapabilityPa
     if !cfg!(target_os = "windows") {
         return Ok(report_missing("当前平台不支持 Windows 能力包安装"));
     }
-    let executable = std::env::current_exe()
+    let executable = crate::app::usb_manager_update::resource_exe()
         .map_err(|error| AppError::Internal(format!("无法确定安装器路径: {error}")))?;
-    let resource_dir = app.path().resource_dir().ok();
+    let resource_dir = crate::app::usb_manager_update::resource_dir(app).ok();
     let Some(source) = find_pack(&executable, resource_dir.as_deref()) else {
         return Ok(report_missing(
             "未找到 content\\codex-starter-kit；请使用包含能力包的完整 U 盘发行目录",
@@ -2773,9 +2773,9 @@ pub fn install(
     if !cfg!(target_os = "windows") {
         return Ok(report_missing("当前平台不支持 Windows 能力包安装"));
     }
-    let executable = std::env::current_exe()
+    let executable = crate::app::usb_manager_update::resource_exe()
         .map_err(|error| AppError::Internal(format!("无法确定安装器路径: {error}")))?;
-    let resource_dir = app.path().resource_dir().ok();
+    let resource_dir = crate::app::usb_manager_update::resource_dir(app).ok();
     let Some(source) = find_pack(&executable, resource_dir.as_deref()) else {
         return Ok(report_missing(
             "未找到 content\\codex-starter-kit；请确认 U 盘发行包包含完整能力包",

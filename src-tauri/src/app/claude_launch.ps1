@@ -1,9 +1,6 @@
 $ErrorActionPreference = 'Stop'
 try {
-    # This worker uses the Windows PowerShell modules, including Appx.
     $env:PSModulePath = $PSHOME + '\Modules'
-    # Respect all configured policies. Only an unconfigured client needs a
-    # process-local policy to run the local worker bundled with the manager.
     if (!(Get-ExecutionPolicy -List | Where-Object ExecutionPolicy -ne Undefined)) {
         Set-ExecutionPolicy RemoteSigned -Scope Process -Force
     }
@@ -14,6 +11,13 @@ try {
     }
     exit $LASTEXITCODE
 } catch [System.Management.Automation.PSSecurityException] {
+    try {
+        switch (Get-ExecutionPolicy) {
+            Restricted { exit 56 }
+            AllSigned { exit 57 }
+            RemoteSigned { exit 58 }
+        }
+    } catch {}
     exit 39
 } catch {
     exit 40

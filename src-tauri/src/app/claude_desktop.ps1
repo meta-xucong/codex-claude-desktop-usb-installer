@@ -41,6 +41,7 @@ function SyncShared($kind) {
     $locked = $false
     try {
         try { $locked = $mutex.WaitOne() } catch [Threading.AbandonedMutexException] { $locked = $true }
+        if ($kind -ceq 'capabilities') { SetMissingBrowserDefault }
         $parts = switch ($kind) {
             'prepare' { 'skills','connections' }
             'capabilities' { 'skills','connections' }
@@ -129,6 +130,11 @@ function ConfigureDesktopProvider {
             foreach ($field in 'inferenceModels','modelDiscoveryEnabled','inferenceGatewayBaseUrl') {
                 if ($previous.PSObject.Properties[$field]) { $profile | Add-Member -Force NoteProperty $field $previous.$field }
             }
+            foreach ($setting in $previous.PSObject.Properties) {
+                if ($setting.Name -like 'builtinBrowser*' -or $setting.Name -eq 'coworkEgressAllowedHosts') {
+                    $profile | Add-Member -Force NoteProperty $setting.Name $setting.Value
+                }
+            }
             if ($previous.inferenceGatewayBaseUrl -clike 'http://127.0.0.1:*') {$profile.inferenceCredentialHelper=$previous.inferenceCredentialHelper}
             PutText $profilePath ($profile|ConvertTo-Json -Depth 32)
         }
@@ -141,6 +147,13 @@ function PutText($path, $text) {
         if ([IO.File]::Exists($path)) { [IO.File]::Replace($tmp,$path,[NullString]::Value) }
         else { [IO.File]::Move($tmp,$path) }
     } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+function SetMissingBrowserDefault {
+    $profile = ReadJson $profilePath
+    if ($null -eq $profile.PSObject.Properties['builtinBrowserEnabled']) {
+        $profile | Add-Member -NotePropertyName builtinBrowserEnabled -NotePropertyValue $true
+        PutText $profilePath ($profile | ConvertTo-Json -Depth 32)
+    }
 }
 function InstallNativeCredentialHost([switch]$forModelRelay) {
     $bytes = [Convert]::FromBase64String($env:CAM_CLAUDE_HELPER_EXE)
@@ -670,6 +683,7 @@ try {
     } elseif ($legacyModels) {
         $failure=29; ConfigureDesktopProvider; $failure=27
     }
+    SetMissingBrowserDefault
     # Existing MSIX users may have a helper that only recognizes WindowsApps.
     if (![IO.File]::Exists($helper) -or [IO.File]::ReadAllText($helper) -cne $env:CAM_CLAUDE_HELPER_BODY) {PutText $helper $env:CAM_CLAUDE_HELPER_BODY}
     # For a pending replacement, CompleteSelection switches the helper while

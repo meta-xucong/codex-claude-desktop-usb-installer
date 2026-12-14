@@ -317,7 +317,8 @@ fn discover_bundle(
     executable: &Path,
     package_override: Option<&Path>,
 ) -> Result<OfflineBundle, AppError> {
-    let executable = executable
+    let base_exe = super::usb_manager_update::overlay().map(|(l, _)| l.root.join("CodexAppManager.exe"));
+    let executable = base_exe.as_deref().unwrap_or(executable)
         .canonicalize()
         .unwrap_or_else(|_| executable.to_path_buf());
     let root = executable

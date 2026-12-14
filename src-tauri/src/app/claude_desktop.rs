@@ -7,6 +7,22 @@ const BUNDLED_PAIR: &str = "6.28899.6.0/2.1.330";
 const DESKTOP_INSTALLER: &str = "payload/claude/Claude-6.28899.6-x64.exe";
 
 #[cfg(windows)]
+const DESKTOP_WORKER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/claude-desktop-worker.ps1"));
+#[cfg(windows)]
+const STAGE_WORKER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/claude-desktop-stage.ps1"));
+
+#[cfg(windows)]
+fn script_policy_error(code: u32) -> Option<&'static str> {
+    Some(match code {
+        39 => "Windows 拒绝运行 Claude 安装脚本。请由管理员核对 PowerShell 和应用控制事件。",
+        56 => "本机 PowerShell 策略为 Restricted，禁止运行脚本。请联系管理员确认本机允许的安装方式。",
+        57 => "本机 PowerShell 策略为 AllSigned，Claude 安装脚本未获准运行。请使用带受信发布者签名的版本。",
+        58 => "本机 PowerShell 策略为 RemoteSigned，Claude 安装脚本未获准运行。请核对文件来源标记和发布者签名。",
+        _ => return None,
+    })
+}
+
+#[cfg(windows)]
 fn stage_desktop(powershell: &Path, media_dir: &Path, updating: bool, expected: Option<&str>, progress: &(impl Fn(&str) + Sync)) -> Result<String, AppError> {
     use std::os::windows::process::CommandExt;
     use std::process::Stdio;
@@ -15,7 +31,7 @@ fn stage_desktop(powershell: &Path, media_dir: &Path, updating: bool, expected: 
     // the byte-checked file read-only until the child has exited.
     let _path_guard = super::uninstall_cleanup::pin_readonly_path(&script)
         .map_err(|e| AppError::Engine(format!("无法固定随包 Claude 部署脚本：{e}")))?;
-    let _script_guard = open_worker(&script, include_str!("claude_stage_desktop.ps1"))?;
+    let _script_guard = open_worker(&script, STAGE_WORKER)?;
     let ps_home = powershell.parent().expect("system PowerShell executable has a parent");
     let operation = if updating { "update" } else { "install" };
     let failure = |phase: &str, e: std::io::Error| {
@@ -60,13 +76,15 @@ fn stage_desktop(powershell: &Path, media_dir: &Path, updating: bool, expected: 
         let detail = String::from_utf8_lossy(&output.stderr);
         let reason = detail.lines().find(|s| s.starts_with("Claude deployment failed at line "));
         log::warn!("Claude desktop stage action={operation} exit={code} {}", reason.unwrap_or(""));
+        if let Some(message) = script_policy_error(code as u32) {
+            return Err(AppError::ClaudeDeployment(message.into()));
+        }
         let reason = reason.unwrap_or("");
         let download = if reason.contains("phase=desktop ") { Some("Claude 桌面安装包") }
             else if reason.contains("phase=code ") { Some("Claude Code 运行时") } else { None };
         let detail = reason.split_once("reason=").map_or("传输未完成", |(_, v)| v);
         let message = match (code, download) {
             (31, Some(file)) => format!("下载{file}失败（{detail}）。"),
-            (39, _) => "Windows PowerShell 执行策略阻止了随包部署脚本。".to_owned(),
             (40, _) => "Windows PowerShell 无法加载随包部署脚本。".to_owned(),
             _ => format!("部署脚本已运行，退出码 {code}。{}", reason),
         };
@@ -83,18 +101,18 @@ pub fn included(root: &Path) -> bool {
 }
 
 #[cfg(windows)]
-fn open_worker(path: &Path, source: &str) -> Result<std::fs::File, AppError> {
+fn open_worker(path: &Path, embedded: &[u8]) -> Result<std::fs::File, AppError> {
     use std::io::Read;
     use std::os::windows::fs::OpenOptionsExt;
     // The worker receives the USB account on prepare. Keep the checked file
     // open without write/delete sharing until Windows PowerShell exits.
     let mut file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path)
         .map_err(|e| AppError::Engine(format!("无法打开随包 Claude 安装脚本：{e}")))?;
-    let expected = format!("\u{feff}{}", source.replace("\r\n", "\n"));
+    let expected = embedded.strip_suffix(&[0]).expect("delimited build resource");
     let mut actual = Vec::new();
     (&mut file).take(expected.len() as u64 + 1).read_to_end(&mut actual)
         .map_err(|e| AppError::Engine(format!("无法读取随包 Claude 安装脚本：{e}")))?;
-    if actual != expected.as_bytes() {
+    if actual != expected {
         return Err(AppError::Engine("USB_BUNDLE_CLAUDE_WORKER：Claude 安装脚本与本版管理器不匹配。".into()));
     }
     Ok(file)
@@ -145,7 +163,7 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
     }
     let pipe = codex_entry_ipc::current_pipe_for(&root).map_err(AppError::Engine)?;
     let mut env: Vec<(OsString, OsString)> = vec![
-        ("CAM_CLAUDE_MEDIA".into(), root.join("payload/claude").into()),
+        ("CAM_CLAUDE_MEDIA".into(), super::capability_pack::powershell_provider_path(&root.join("payload/claude"))),
         ("CAM_CLAUDE_PIPE".into(), pipe.trim_start_matches(r"\\.\pipe\").into()),
         ("CAM_CLAUDE_ID".into(), OsString::from(&identity)),
         ("CAM_CLAUDE_ACTION".into(), action.into()),
@@ -209,7 +227,7 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
     }
     let powershell = super::runtime::windows_powershell()?;
     let script = root.join("payload/claude/claude-desktop-worker.ps1");
-    let _worker_file = open_worker(&script, include_str!("claude_desktop.ps1"))?;
+    let _worker_file = open_worker(&script, DESKTOP_WORKER)?;
     let args = ["-NoLogo", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command",
         include_str!("claude_launch.ps1")]
         .map(OsString::from);
@@ -287,6 +305,10 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
         code = run(&env)?;
         if code == 0 { stage("complete"); }
     }
+    if let Some(message) = script_policy_error(code) {
+        log::warn!("Claude desktop worker action={action} exit_code={code} {message}");
+        return Err(AppError::Engine(message.into()));
+    }
     match code {
         10 | 11 | 12 | 14 | 15 if action == "status" => Ok(code),
         13 if action == "update" => Ok(code),
@@ -314,7 +336,6 @@ fn worker_with_update(action: &'static str, stage: impl Fn(&str) + Sync, model: 
             53 => "目标桌面与 Code 的版本配对尚未验证可手动添加第三方模型，已保留当前版本。",
             54 => "已没有待恢复的 Claude 更新，请重新检查更新。",
             51 => "Claude Code 所需的 Git 或 Bash 未能运行。请检查本机 Git 安装后重试。",
-            39 => "Windows PowerShell 执行策略阻止了 Claude 安装助手。请联系本机管理员核对策略。",
             40 => "Windows PowerShell 未能加载随包 Claude 安装助手。请检查双端安装包和本机策略。",
             _ => return Err(AppError::Engine(format!("Claude 本机检查或部署失败（{code}）。"))),
         }.into())),
@@ -496,10 +517,10 @@ mod tests {
         std::fs::create_dir(&root).unwrap();
         let script = root.join("claude-desktop-stage.ps1");
         let missing = root.join("missing.exe");
-        let write = |src: &str| std::fs::write(&script, format!("\u{feff}{}", src.replace("\r\n", "\n"))).unwrap();
-        write(include_str!("claude_desktop.ps1"));
+        let write = |embedded: &[u8]| std::fs::write(&script, embedded.strip_suffix(&[0]).unwrap()).unwrap();
+        write(super::DESKTOP_WORKER);
         assert!(super::stage_desktop(&missing, &root, false, None, &|_| {}).unwrap_err().to_string().contains("不匹配"));
-        write(include_str!("claude_stage_desktop.ps1"));
+        write(super::STAGE_WORKER);
         for update in [false, true] {
             let err = super::stage_desktop(&missing, &root, update, None, &|_| {}).unwrap_err();
             assert_eq!(err.code(), "claude_deployment");
@@ -553,13 +574,13 @@ mod tests {
     #[test]
     fn only_matching_worker_can_receive_the_install_request() {
         let path = std::env::temp_dir().join(format!("claude-worker-{}.ps1", uuid::Uuid::new_v4()));
-        let body = concat!("\u{feff}", include_str!("claude_desktop.ps1")).replace("\r\n", "\n");
+        let body = super::DESKTOP_WORKER.strip_suffix(&[0]).unwrap();
         std::fs::write(&path, body).unwrap();
-        let locked = open_worker(&path, include_str!("claude_desktop.ps1")).unwrap();
+        let locked = open_worker(&path, super::DESKTOP_WORKER).unwrap();
         assert!(std::fs::OpenOptions::new().write(true).open(&path).is_err());
         drop(locked);
         std::fs::write(&path, b"exit 0").unwrap();
-        assert!(open_worker(&path, include_str!("claude_desktop.ps1")).is_err());
+        assert!(open_worker(&path, super::DESKTOP_WORKER).is_err());
         std::fs::remove_file(path).unwrap();
     }
 }

@@ -29,8 +29,66 @@ const RELEASE_REVOCATION_KEY_PINS: &[(&str, &str)] = &[(
     "b6eec73a151000067a41da78cd523d1e67536a3a601f6fc219f437b443016182",
 )];
 
+// Keep the full release script (including its Authenticode signature) pinned in
+// the manager. The trailing NUL delimits the exact bytes for the layout builder.
+fn prepare_claude_workers(out: &Path) {
+    const INPUT: &str = "CODEX_USB_CLAUDE_SIGNED_WORKERS";
+    println!("cargo:rerun-if-env-changed={INPUT}");
+    let signed_dir = env::var_os(INPUT)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    for (source, name) in [
+        ("src/app/claude_desktop.ps1", "claude-desktop-worker.ps1"),
+        (
+            "src/app/claude_stage_desktop.ps1",
+            "claude-desktop-stage.ps1",
+        ),
+    ] {
+        println!("cargo:rerun-if-changed={source}");
+        let source_text = fs::read_to_string(source)
+            .expect("read Claude worker source")
+            .replace("\r\n", "\n");
+        let mut bytes = if let Some(dir) = &signed_dir {
+            let path = dir.join(name);
+            println!("cargo:rerun-if-changed={}", path.display());
+            let raw = fs::read(&path).expect("read signed Claude worker");
+            let text = std::str::from_utf8(&raw)
+                .expect("signed Claude worker must use UTF-8")
+                .strip_prefix('\u{feff}')
+                .expect("signed Claude worker must have a UTF-8 BOM")
+                .replace("\r\n", "\n");
+            let (body, signature) = text
+                .split_once("\n# SIG # Begin signature block\n")
+                .expect("missing Authenticode signature block");
+            let data = signature
+                .trim_end_matches('\n')
+                .strip_suffix("\n# SIG # End signature block")
+                .expect("invalid Authenticode signature block");
+            assert!(
+                body.trim_end_matches('\n') == source_text.trim_end_matches('\n'),
+                "{name} does not match the current source"
+            );
+            assert!(
+                !data.is_empty()
+                    && data.lines().all(|line| line
+                        .strip_prefix("# ")
+                        .is_some_and(|s| !s.is_empty()
+                            && s.bytes()
+                                .all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b)))),
+                "invalid Authenticode signature data"
+            );
+            raw
+        } else {
+            format!("\u{feff}{source_text}").into_bytes()
+        };
+        bytes.push(0);
+        fs::write(out.join(name), bytes).expect("embed Claude worker");
+    }
+}
+
 fn main() {
     if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        prepare_claude_workers(&PathBuf::from(env::var_os("OUT_DIR").unwrap()));
         let windir = PathBuf::from(env::var_os("SystemRoot").expect("Windows build host required"));
         let output = PathBuf::from(env::var_os("OUT_DIR").unwrap()).join("ClaudeCredentialHost.exe");
         let host = "src/app/ClaudeCredentialHost.cs";

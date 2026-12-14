@@ -60,6 +60,7 @@ pub mod usb_bundle;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod usb_guard;
 pub mod usb_host;
+pub mod usb_manager_update;
 pub mod usb_media_cleanup;
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod usb_revocation;

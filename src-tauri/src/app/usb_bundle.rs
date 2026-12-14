@@ -338,10 +338,11 @@ fn verify_release_tree(root: &Path, listed: &HashSet<String>) -> Result<(), AppE
     Ok(())
 }
 
-fn sha256_file(path: &Path) -> Result<String, AppError> {
+fn hash_and_size(path: &Path) -> Result<(String, u64), AppError> {
     let mut file = fs::File::open(path)
         .map_err(|error| bundle_error(format!("打开文件失败 {}：{error}", path.display())))?;
     let mut hasher = Sha256::new();
+    let mut size = 0_u64;
     let mut buffer = [0_u8; 128 * 1024];
     loop {
         let read = file
@@ -351,9 +352,10 @@ fn sha256_file(path: &Path) -> Result<String, AppError> {
             break;
         }
         hasher.update(&buffer[..read]);
+        size += read as u64;
     }
     let digest = hasher.finalize();
-    Ok(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+    Ok((digest.iter().map(|byte| format!("{byte:02x}")).collect(), size))
 }
 
 #[cfg(test)]
@@ -581,27 +583,55 @@ fn install_only_input(relative: &str, payload_relative: &str) -> bool {
     )
 }
 
-/// Only immutable release rows whose bytes are deferred until their consumer.
+/// Bind the three metadata files as one snapshot. Only the explicitly requested
+/// immutable entries will cause I/O on the release files themselves.
+struct SignedReleaseFiles {
+    manifest: serde_json::Value,
+    usb: serde_json::Value,
+    sums: String,
+}
+
+impl SignedReleaseFiles {
+    fn read(root: &Path, signed_anchor: &str) -> Result<Self, AppError> {
+        if is_reparse(root)? { return Err(bundle_error("bundle 根目录不能是重解析点")); }
+        for name in [ROOT_MANIFEST, USB_MANIFEST, SUMS_FILE] {
+            reject_reparse_ancestors(root, &root.join(name))?;
+        }
+        let (manifest, manifest_bytes) = read_json_snapshot(root, ROOT_MANIFEST)?;
+        let (usb, usb_bytes) = read_json_snapshot(root, USB_MANIFEST)?;
+        let sums = read_bounded_file(&root.join(SUMS_FILE), MAX_SHA_SUMS_BYTES, SUMS_FILE)?;
+        let anchor = codex_usb_license::stable_anchor_sha256_from_bytes(&manifest_bytes, &usb_bytes, &sums)
+            .map_err(|e| bundle_error(e.to_string()))?;
+        if !anchor.eq_ignore_ascii_case(signed_anchor) { return Err(bundle_error("使用组件时 U 盘清单已变化")); }
+        let sums = String::from_utf8(sums).map_err(|e| bundle_error(e.to_string()))?;
+        Ok(Self { manifest, usb, sums })
+    }
+
+    fn digest(&self, relative: &str) -> Result<String, AppError> {
+        self.sums.lines().find_map(|line| {
+            let mut fields = line.split_whitespace();
+            let digest = fields.next()?;
+            (fields.next() == Some(relative) && fields.next().is_none()).then(|| digest.to_ascii_lowercase())
+        }).ok_or_else(|| bundle_error(format!("发布清单缺少组件：{relative}")))
+    }
+
+    fn verify_file(&self, root: &Path, relative: &str) -> Result<String, AppError> {
+        let path = root.join(relative);
+        reject_reparse_ancestors(root, &path)?;
+        let expected = self.digest(relative)?;
+        let (actual, _) = hash_and_size(&path)?;
+        if actual != expected { return Err(bundle_error(format!("SHA 不匹配：{relative}"))); }
+        Ok(actual)
+    }
+}
+
 pub(super) fn deferred_input_digest(root: &Path, relative: &str, signed_anchor: &str) -> Result<String, AppError> {
-    if !matches!(relative, "resources/ccswitch/CodexSwitch.exe"
+    if !matches!(relative, "ccswitch/CodexSwitch.exe" | "resources/ccswitch/CodexSwitch.exe"
         | "content/codex-starter-kit/runtime/bundled/product-design-dependencies-win-x64.zip") {
         return Err(bundle_error("该路径不是延后校验的发布文件"));
     }
-    for name in [ROOT_MANIFEST, USB_MANIFEST, SUMS_FILE, relative] {
-        reject_reparse_ancestors(root, &root.join(name))?;
-    }
-    let manifest = read_bounded_file(&root.join(ROOT_MANIFEST), MAX_MANIFEST_BYTES, ROOT_MANIFEST)?;
-    let usb = read_bounded_file(&root.join(USB_MANIFEST), MAX_MANIFEST_BYTES, USB_MANIFEST)?;
-    let sums = read_bounded_file(&root.join(SUMS_FILE), MAX_SHA_SUMS_BYTES, SUMS_FILE)?;
-    let anchor = codex_usb_license::stable_anchor_sha256_from_bytes(&manifest, &usb, &sums)
-        .map_err(|e| bundle_error(e.to_string()))?;
-    if !anchor.eq_ignore_ascii_case(signed_anchor) { return Err(bundle_error("使用组件时 U 盘清单已变化")); }
-    let text = std::str::from_utf8(&sums).map_err(|e| bundle_error(e.to_string()))?;
-    text.lines().find_map(|line| {
-        let mut fields = line.split_whitespace();
-        let digest = fields.next()?;
-        (fields.next() == Some(relative) && fields.next().is_none()).then(|| digest.to_ascii_lowercase())
-    }).ok_or_else(|| bundle_error(format!("发布清单缺少组件：{relative}")))
+    reject_reparse_ancestors(root, &root.join(relative))?;
+    SignedReleaseFiles::read(root, signed_anchor)?.digest(relative)
 }
 
 fn verify_sum_rows(
@@ -685,36 +715,25 @@ fn verify_sum_rows(
                 .any(|target| target.eq_ignore_ascii_case(&relative))
         }) && !path.exists();
         let deferred_input = mode == BundleVerificationMode::InstalledLaunch && install_only_input(&relative, payload_relative);
-        let actual = if allowed_missing {
-            expected.to_ascii_lowercase()
+        let (actual, size) = if allowed_missing {
+            (expected.to_ascii_lowercase(), 0)
         } else {
             let is_file = if user_media { media_metadata.is_some() } else { path.is_file() };
             if !is_file {
                 return Err(bundle_error(format!("SHA 清单文件不存在：{relative}")));
             }
             let path = ensure_inside_resolved(&root_resolved, &path)?;
-            if deferred_input {
+            if let Some(metadata) = media_metadata.filter(|_| deferred_input) {
                 deferred += 1;
                 // Compare signed manifest declarations below, not a claimed content verification.
-                expected.to_ascii_lowercase()
+                (expected.to_ascii_lowercase(), metadata.len())
             } else {
-                sha256_file(&path)?
+                hash_and_size(&path)?
             }
         };
         if !actual.eq_ignore_ascii_case(expected) {
             return Err(bundle_error(format!("SHA 不匹配：{relative}")));
         }
-        let size = if allowed_missing {
-            0
-        } else if let Some(metadata) = media_metadata.filter(|_| deferred_input) {
-            metadata.len()
-        } else {
-            fs::metadata(&path)
-                .map_err(|error| {
-                    bundle_error(format!("读取文件大小失败 {}：{error}", path.display()))
-                })?
-                .len()
-        };
         ledger.insert(relative.clone(), (actual.clone(), size));
         if relative.eq_ignore_ascii_case(payload_relative) {
             payload_sha = Some(actual);
@@ -1098,11 +1117,8 @@ fn required_bundle_file(root: &Path, relative: &str) -> Result<PathBuf, AppError
 }
 
 #[cfg(test)]
-fn hash_and_size(path: &Path) -> Result<(String, u64), AppError> {
-    let size = fs::metadata(path)
-        .map_err(|error| bundle_error(format!("读取文件大小失败 {}：{error}", path.display())))?
-        .len();
-    Ok((sha256_file(path)?, size))
+fn sha256_file(path: &Path) -> Result<String, AppError> {
+    Ok(hash_and_size(path)?.0)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1747,15 +1763,31 @@ pub(super) fn verify_runtime_components(root: &Path) -> Result<BundleIntegrityRe
     verify_bundle_integrity_mode(root, BundleVerificationMode::RuntimeComponents)
 }
 
-/// Return only the fields consumed by launch. A scoped check is never a full release report.
-pub(super) fn verify_manager_open(root: &Path) -> Result<BundleIntegrityReport, AppError> {
-    verify_bundle_integrity_mode(root, BundleVerificationMode::InstalledLaunch)
+pub(super) fn verify_manager_open(root: &Path, signed_anchor: &str) -> Result<String, AppError> {
+    let release = SignedReleaseFiles::read(root, signed_anchor)?;
+    verify_formal_signing_binding(&release.usb)?;
+    verify_runtime_state(root)?;
+    if let Some((_, v)) = super::usb_manager_update::overlay() {
+        // The fixed launcher pins and hashes the selected EXE before CreateProcess.
+        return Ok(v.sha256.clone());
+    }
+    release.verify_file(root, "CodexAppManager.exe")
 }
 
-pub(super) fn verify_installed_launch(root: &Path) -> Result<(String, bool), AppError> {
-    let report = verify_manager_open(root)?;
-    Ok((report.anchor_sha256, report.direct_entry_required))
+pub(super) fn verify_installed_launch(root: &Path, signed_anchor: &str) -> Result<bool, AppError> {
+    let release = SignedReleaseFiles::read(root, signed_anchor)?;
+    let schema = required_u64(&release.manifest, "/schemaVersion")?;
+    if schema != 3 { return Err(bundle_error("已签名启动要求 schemaVersion=3")); }
+    let direct_entry = direct_entry_policy_required(&release.manifest, schema)?;
+    release.verify_file(root, "CodexEntryShim.exe")?;
+    #[cfg(feature = "usb-cua-helper-mta-experiment")]
+    release.verify_file(root, USB_CUA_HELPER)?;
+    Ok(direct_entry)
 }
+
+#[cfg(feature = "usb-cua-helper-mta-experiment")]
+pub(super) const USB_CUA_HELPER: &str =
+    "resources/codex-cua-helper-experiment/codex-computer-use-mta-wrapper-candidate-v3.exe";
 
 
 #[cfg(test)]
@@ -1959,6 +1991,68 @@ mod tests {
     }
 
     #[test]
+    fn signed_open_and_launch_read_only_the_files_they_execute() {
+        let root = std::env::temp_dir().join(format!("usb-open-scope-{}", uuid::Uuid::new_v4()));
+        let capability = json!({"schemaVersion":3,"anchorSchema":3});
+        let payload = "payload/OpenAI.Codex_x64.msix";
+        let manifest = json!({"schemaVersion":3,"payload":{"path":payload},"updateCapability":capability,
+            "directEntryPolicy":{"required":true,"shim":"CodexEntryShim.exe","failure":"closed"}});
+        let key = [7u8; 32];
+        let digest = |bytes: &[u8]| Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect::<String>();
+        let usb = json!({"updateCapability":capability,"usbGuard":{"signing":{"policy":"SignedRequired",
+            "keyId":"open-test","publicKeySha256":digest(&key)}}});
+        fs::create_dir_all(&root).unwrap();
+        fs::write(root.join(ROOT_MANIFEST), manifest.to_string()).unwrap();
+        fs::write(root.join(USB_MANIFEST), usb.to_string()).unwrap();
+        let mut rows = String::new();
+        for name in [ROOT_MANIFEST, USB_MANIFEST, payload, "ccswitch/CodexSwitch.exe",
+            "content/skills/absent/SKILL.md", "CodexAppManager.exe", "CodexEntryShim.exe",
+            #[cfg(feature = "usb-cua-helper-mta-experiment")] USB_CUA_HELPER,
+        ] {
+            let bytes = name.as_bytes();
+            rows.push_str(&format!("{}  {name}\n", digest(bytes)));
+            if name.ends_with(".exe") && !name.starts_with("ccswitch/") {
+                let path = root.join(name);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, bytes).unwrap();
+            }
+        }
+        fs::write(root.join(SUMS_FILE), &rows).unwrap();
+        let anchor = codex_usb_license::stable_anchor_sha256(&root).unwrap();
+        crate::app::usb_guard::with_test_license_public_key("open-test", &BASE64.encode(key), || {
+            assert_eq!(verify_manager_open(&root, &anchor).unwrap(), sha256_file(&root.join("CodexAppManager.exe")).unwrap());
+            assert!(verify_installed_launch(&root, &anchor).unwrap());
+            assert!(verify_runtime_components(&root).is_err());
+            fs::write(root.join("CodexEntryShim.exe"), b"changed").unwrap();
+            assert!(verify_installed_launch(&root, &anchor).is_err());
+            assert!(verify_manager_open(&root, &anchor).is_ok());
+            fs::write(root.join("CodexAppManager.exe"), b"changed").unwrap();
+            assert!(verify_manager_open(&root, &anchor).is_err());
+            fs::write(root.join(SUMS_FILE), rows.replace("CodexAppManager.exe", "other.exe")).unwrap();
+            assert!(SignedReleaseFiles::read(&root, &anchor).is_err());
+        });
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[ignore = "read-only comparison on a supplied clean release"]
+    fn compare_real_release_manager_open() {
+        let root = PathBuf::from(std::env::var_os("CODEX_QA_OPEN_RELEASE").unwrap());
+        let anchor = codex_usb_license::stable_anchor_sha256(&root).unwrap();
+        for round in 1..=3 {
+            let start = std::time::Instant::now();
+            let legacy = verify_bundle_integrity_mode(&root, BundleVerificationMode::InstalledLaunch).unwrap();
+            let old_ms = start.elapsed().as_millis();
+            let start = std::time::Instant::now();
+            assert_eq!(verify_manager_open(&root, &anchor).unwrap(), legacy.manager_digest);
+            let open_ms = start.elapsed().as_millis();
+            let start = std::time::Instant::now();
+            assert_eq!(verify_installed_launch(&root, &anchor).unwrap(), legacy.direct_entry_required);
+            println!("round={round} old_files={} old_ms={old_ms} open_ms={open_ms} launch_ms={}", legacy.files_verified,start.elapsed().as_millis());
+        }
+    }
+
+    #[test]
     fn deferred_inputs_use_the_signed_rows_even_if_the_archive_and_its_checksum_are_replaced() {
         let root = std::env::temp_dir().join(format!("usb-deferred-{}", uuid::Uuid::new_v4()));
         let archive = "content/codex-starter-kit/runtime/bundled/product-design-dependencies-win-x64.zip";
@@ -1971,7 +2065,8 @@ mod tests {
         fs::write(root.join(ROOT_MANIFEST), manifest.to_string()).unwrap();
         fs::write(root.join(USB_MANIFEST), usb.to_string()).unwrap();
         let mut rows = String::new();
-        for name in [ROOT_MANIFEST, USB_MANIFEST, payload, archive, fallback] {
+        let primary = "ccswitch/CodexSwitch.exe";
+        for name in [ROOT_MANIFEST, USB_MANIFEST, payload, archive, fallback, primary] {
             let file = root.join(name);
             if !file.is_file() {
                 fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1981,7 +2076,7 @@ mod tests {
         }
         fs::write(root.join(SUMS_FILE), &rows).unwrap();
         let anchor = codex_usb_license::stable_anchor_sha256(&root).unwrap();
-        for name in [archive, fallback] {
+        for name in [archive, fallback, primary] {
             let file = root.join(name);
             let expected = deferred_input_digest(&root, name, &anchor).unwrap();
             assert_eq!(sha256_file(&file).unwrap(), expected);

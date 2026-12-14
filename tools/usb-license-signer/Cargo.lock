@@ -1482,6 +1482,7 @@ dependencies = [
  "codex-usb-license",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "hyper",
  "quick-xml",
  "reqwest",
  "rustls",

@@ -19,44 +19,23 @@ fn main() {
 
 #[cfg(target_os = "windows")]
 fn run() -> Result<(), String> {
-    use std::process::Command;
-
     if let Some(product) = installed_legacy_security_software()? {
         return Err(format!(
             "检测到已安装的旧版安全软件：{product}。为避免其干扰安装，请先卸载该软件，再重新运行安装器。"
         ));
     }
 
-    let launcher =
-        std::env::current_exe().map_err(|error| format!("无法确定 U 盘入口路径：{error}"))?;
-    let root = launcher
-        .parent()
-        .ok_or_else(|| "U 盘入口没有可用的父目录".to_string())?;
-    let manager = root.join("CodexAppManager.exe");
-    if !manager.is_file() {
-        return Err(format!(
-            "缺少同目录的 CodexAppManager.exe：{}。请将 U 盘一键包完整复制，不要只复制入口 EXE。",
-            manager.display()
-        ));
+    #[cfg(feature="migration")]
+    return update::migrate();
+    #[cfg(not(feature="migration"))]
+    {
+        let exe=std::env::current_exe().and_then(|p|p.canonicalize()).map_err(usb_manager_update::ioerr)?;
+        update::run(&exe, std::env::args_os().skip(1).collect())
     }
-    if !root.join("manifest.json").is_file() || !root.join("payload").is_dir() {
-        return Err(
-            "未找到 manifest.json 或 payload 目录。请从 U 盘一键包根目录启动，保持目录结构不变。"
-                .to_string(),
-        );
-    }
-
-    let mut arguments = std::env::args_os().skip(1).collect::<Vec<_>>();
-    if !arguments.iter().any(|arg| arg == "--codex-usb-elevated") {
-        arguments.push("--codex-usb-elevated".into());
-    }
-    Command::new(&manager)
-        .args(arguments)
-        .current_dir(root)
-        .spawn()
-        .map_err(|error| format!("启动 CodexAppManager.exe 失败：{error}"))?;
-    Ok(())
 }
+
+#[cfg(windows)]
+mod update;
 
 #[cfg(target_os = "windows")]
 fn installed_legacy_security_software() -> Result<Option<&'static str>, String> {

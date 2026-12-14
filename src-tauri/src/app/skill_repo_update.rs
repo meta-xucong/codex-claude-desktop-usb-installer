@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle};
 use tokio::task::JoinSet;
 use url::Url;
 use uuid::Uuid;
@@ -602,7 +602,7 @@ fn source_resource_candidates(app: &AppHandle) -> Vec<(String, PathBuf)> {
     // The USB build is a portable layout. Prefer the resources directory next
     // to the actual running manager so a stale Cargo/Tauri resource directory
     // cannot win over the release files the user launched.
-    if let Ok(executable) = std::env::current_exe() {
+    if let Ok(executable) = crate::app::usb_manager_update::resource_exe() {
         if let Some(parent) = executable.parent() {
             add(
                 "portable-resources",
@@ -611,7 +611,7 @@ fn source_resource_candidates(app: &AppHandle) -> Vec<(String, PathBuf)> {
             add("portable-sibling", parent.join(SOURCE_RESOURCE));
         }
     }
-    if let Ok(resource_dir) = app.path().resource_dir() {
+    if let Ok(resource_dir) = crate::app::usb_manager_update::resource_dir(app) {
         add("tauri-resource-dir", resource_dir.join(SOURCE_RESOURCE));
     }
     candidates
@@ -632,6 +632,9 @@ fn source_resource_error(
 }
 
 fn source_directory(app: &AppHandle) -> Result<SkillHubSourceDirectory, HotError> {
+    if super::usb_guard::signed_required() && super::usb_guard::guard_required() {
+        return parse_source_directory(EMBEDDED_SOURCE_DIRECTORY);
+    }
     let candidates = source_resource_candidates(app);
     for (label, path) in &candidates {
         let metadata = match fs::symlink_metadata(path) {
@@ -748,8 +751,8 @@ fn base_manifest_resource_candidates_for(
 }
 
 fn base_manifest_resource_candidates(app: &AppHandle) -> Vec<(String, PathBuf)> {
-    let executable = std::env::current_exe().ok();
-    let resource_dir = app.path().resource_dir().ok();
+    let executable = crate::app::usb_manager_update::resource_exe().ok();
+    let resource_dir = crate::app::usb_manager_update::resource_dir(app).ok();
     base_manifest_resource_candidates_for(executable.as_deref(), resource_dir.as_deref())
 }
 
@@ -1443,6 +1446,9 @@ fn parse_base_manifest_bytes(bytes: &[u8]) -> Result<BaseManifest, HotError> {
 }
 
 fn base_manifest(app: &AppHandle) -> Result<BaseManifest, HotError> {
+    if super::usb_guard::signed_required() && super::usb_guard::guard_required() {
+        return parse_base_manifest_bytes(EMBEDDED_BASE_MANIFEST);
+    }
     let candidates = base_manifest_resource_candidates(app);
     for (label, path) in &candidates {
         let metadata = match metadata_optional(path) {

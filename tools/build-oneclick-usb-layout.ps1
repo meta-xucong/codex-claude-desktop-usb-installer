@@ -10,6 +10,7 @@ param(
     [string]$UsbPolicy = "",
     [string]$UsbSigningProfilePath = "",
     [switch]$UsbCdpDiagnostic,
+    [switch]$LocalTransfer,
     [switch]$InternalSigned,
     [switch]$SkipSignature
 )
@@ -187,6 +188,28 @@ function Assert-AuthenticodePe([string]$Path, [string]$Label) {
     }
 }
 
+function Get-ClaudeLayoutWorkers([string]$SignedDir, [bool]$Release) {
+    if ($Release -and [string]::IsNullOrWhiteSpace($SignedDir)) {
+        throw '双端发行包缺少已签名的 Claude 安装助手。请在编译管理器前设置 CODEX_USB_CLAUDE_SIGNED_WORKERS，并在打包时沿用该目录。'
+    }
+    $sources = [ordered]@{'claude-desktop-worker.ps1'='claude_desktop.ps1'; 'claude-desktop-stage.ps1'='claude_stage_desktop.ps1'}
+    $workers = [ordered]@{}
+    foreach ($name in $sources.Keys) {
+        if ($SignedDir) {
+            $inputFile = (Get-Item -LiteralPath (Join-Path $SignedDir $name) -ErrorAction Stop).FullName
+            $file = [IO.File]::OpenRead($inputFile)
+            try {
+                Assert-AuthenticodePe $inputFile $name
+                $workers[$name] = [IO.File]::ReadAllBytes($inputFile)
+            } finally { $file.Dispose() }
+        } else {
+            $body = [IO.File]::ReadAllText((Join-Path "$repo/src-tauri/src/app" $sources[$name])).Replace("`r`n","`n")
+            $workers[$name] = [Text.Encoding]::UTF8.GetBytes(([string][char]0xfeff) + $body)
+        }
+    }
+    return $workers
+}
+
 function Assert-CompiledUsbManagerBinding([string]$Path, [string]$KeyId, [string]$PublicKeyB64, [string]$PublicKeySha256) {
     if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw "USB 管理器不存在，无法验证编译期签名绑定：$Path"
@@ -280,6 +303,12 @@ function Assert-NoSuccessfulStateResidue([string]$RootPath) {
             throw "构建输出包含成功状态不允许的事务/临时残留：$relative"
         }
     }
+}
+
+if ($ClaudeMediaSource) {
+    # Locally copied media can use the same source workers embedded by build.rs.
+    # Download distribution retains its publisher signature requirement.
+    $claudeLayoutWorkers = Get-ClaudeLayoutWorkers $env:CODEX_USB_CLAUDE_SIGNED_WORKERS ($UsbPolicy -eq 'SignedRequired' -and -not $LocalTransfer)
 }
 
 & (Join-Path $PSScriptRoot "build-usb-layout.ps1") `
@@ -704,10 +733,15 @@ if ($ClaudeMediaSource) {
     foreach ($name in $desktopName,$runtimeName,'Git-2.56.1-64-bit.exe') {
         Copy-Item -LiteralPath (Join-Path $ClaudeMediaSource $name) -Destination (Join-Path $dest $name) -ErrorAction Stop
     }
-    $worker = [IO.File]::ReadAllText((Join-Path $repo 'src-tauri\src\app\claude_desktop.ps1')).Replace("`r`n","`n")
-    [IO.File]::WriteAllText((Join-Path $dest 'claude-desktop-worker.ps1'), $worker, [Text.UTF8Encoding]::new($true))
-    $stage = [IO.File]::ReadAllText((Join-Path $repo 'src-tauri\src\app\claude_stage_desktop.ps1')).Replace("`r`n","`n")
-    [IO.File]::WriteAllText((Join-Path $dest 'claude-desktop-stage.ps1'), $stage, [Text.UTF8Encoding]::new($true))
+    $byteEncoding = [Text.Encoding]::GetEncoding(28591)
+    $managerImage = $byteEncoding.GetString([IO.File]::ReadAllBytes($managerItem.FullName))
+    foreach ($name in $claudeLayoutWorkers.Keys) {
+        $embedded = $byteEncoding.GetString($claudeLayoutWorkers[$name]) + [char]0
+        if ($managerImage.IndexOf($embedded, [StringComparison]::Ordinal) -lt 0) {
+            throw "$name 与编译管理器时使用的脚本或签名不一致"
+        }
+        [IO.File]::WriteAllBytes((Join-Path $dest $name), $claudeLayoutWorkers[$name])
+    }
     $usbManifest.claudeDesktop = [ordered]@{distribution='official-exe';desktop='6.28899.6.0';code='2.1.330'}
 }
 [System.IO.File]::WriteAllText((Join-Path $output "usb-manifest.json"), ($usbManifest | ConvertTo-Json -Depth 8), $utf8NoBom)

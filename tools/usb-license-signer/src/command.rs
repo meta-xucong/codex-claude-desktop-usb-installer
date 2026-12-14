@@ -1032,7 +1032,7 @@ fn activation_summary(
             let status = match error {
                 activation::ActivationError::Revoked => "revoked",
                 activation::ActivationError::Conflict => "conflict",
-                activation::ActivationError::Network
+                activation::ActivationError::Network { .. }
                 | activation::ActivationError::InvalidResponse
                 | activation::ActivationError::Rejected { .. } => "pending",
             };

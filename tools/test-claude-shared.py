@@ -391,7 +391,7 @@ class Desktop {
         shared.save(self.base / version / "release.json", {})
         shared.save(self.base / "connection.json", {"identity": "fixture", "pipe": "pipe"})
         (self.base / "helper.ps1").touch()
-        shared.save(self.base / "profile.json", {"inferenceCredentialHelper": str(self.base / "helper.ps1")})
+        shared.save(self.base / "profile.json", {"inferenceCredentialHelper": str(self.base / "helper.ps1"), "builtinBrowserEnabled": False})
         harness = r"""
 $ErrorActionPreference='Stop'
 $base=$env:QA_BASE; $machineRoot=$base; $action=$env:CAM_CLAUDE_ACTION
@@ -401,7 +401,7 @@ $helper=Join-Path $base 'helper.ps1'; $record=Join-Path $base 'connection.json'
 $nativeHelper=Join-Path $base 'helper.exe'; $profilePath=Join-Path $base 'profile.json'; $failure=27
 $sharedReady=Join-Path $base 'ready-v1'; $exe='fixture'; $connection=$env:QA_CREDENTIAL
 $ast=[Management.Automation.Language.Parser]::ParseFile($env:QA_WORKER,[ref]$null,[ref]$null)
-foreach($fn in $ast.EndBlock.Statements | Where-Object Name -in 'PutText','ReadJson','SyncForDesktop','InstallNativeCredentialHost','SetDesktopHelper'){
+foreach($fn in $ast.EndBlock.Statements | Where-Object Name -in 'PutText','ReadJson','SyncForDesktop','InstallNativeCredentialHost','SetDesktopHelper','SetMissingBrowserDefault'){
     . ([scriptblock]::Create($fn.Extent.Text))
 }
 function Get-Item { return $null }

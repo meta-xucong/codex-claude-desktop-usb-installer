@@ -432,7 +432,10 @@ pub fn manage(operation: &str, model: Option<&str>, expected: Option<&str>, mut 
             let seed = if snapshot["identity"] == identity.as_str() { &snapshot["models"] } else { &Value::Null };
             inherited_candidates(&current, &receipt, seed)
         } else { false };
-        if needs_seed_refresh || legacy_seed {
+        // A user may switch back to exactly the old factory order.
+        let explicit_first = needs_seed_refresh && managed && snapshot["identity"] == identity.as_str()
+            && explicit_preference(&current, &read(&base.join("shared/models.json"))?);
+        if (needs_seed_refresh && !explicit_first) || legacy_seed {
             super::worker_for("defaults", |_| {}, Some((&identity, native.to_string())))?;
             current = read(&profile_path)?;
         }
@@ -465,6 +468,7 @@ pub fn manage(operation: &str, model: Option<&str>, expected: Option<&str>, mut 
                 }
             }
             if rows.is_empty() { rows = ["claude-sonnet-5-5","claude-opus-5-5","claude-haiku-5-5"].map(|id| json!(id)).to_vec(); }
+            prefer_sonnet(&mut rows);
             rows.truncate(200);
             request = json!({"operation":"nativeOnly","directory":rows});
         } else {
@@ -573,8 +577,26 @@ fn manager_view(identity: &str, current: &Value, available: &[Value], supports_g
     view
 }
 
+// Desktop uses the first entry for new sessions. Do not reorder user-managed lists.
+fn prefer_sonnet(rows: &mut [Value]) {
+    if let Some(i) = rows.iter().position(|row| entry_id(row) == Some("claude-sonnet-5-5")) {
+        rows[..=i].rotate_right(1);
+    }
+}
+
 pub(super) fn default_entries(available: &[Value]) -> Value {
-    Value::Array(available.iter().filter(|row| row["_candidate"] != true && entry_id(row).is_some_and(native_id)).take(200).cloned().collect())
+    let mut rows: Vec<_> = available.iter()
+        .filter(|row| row["_candidate"] != true && entry_id(row).is_some_and(native_id))
+        .cloned().collect();
+    prefer_sonnet(&mut rows);
+    rows.truncate(200);
+    Value::Array(rows)
+}
+
+fn explicit_preference(profile: &Value, receipt: &Value) -> bool {
+    receipt["pending"].is_null()
+        && receipt["applied"]["inferenceModels"] == profile["inferenceModels"]
+        && receipt["preferred"].as_str().is_some_and(|id| entry_id(&profile["inferenceModels"][0]) == Some(id))
 }
 
 fn inherited_candidates(profile: &Value, receipt: &Value, seed: &Value) -> bool {
@@ -600,7 +622,8 @@ fn view_for_picker(identity: &str, current: &Value, available: &[Value], classic
     let configured: Vec<_> = current["inferenceModels"].as_array().into_iter().flatten().filter_map(entry_id)
         .map(|id| saved_id(id, current)).collect();
     let automatic = configured.is_empty() && current["modelDiscoveryEnabled"] != false;
-    let native: Vec<_> = available.iter().filter(|row| automatic && row["_candidate"] != true).filter_map(entry_id).filter(|id| native_id(id)).collect();
+    let defaults = if automatic { default_entries(available) } else { Value::Null };
+    let native: Vec<_> = defaults.as_array().into_iter().flatten().filter_map(entry_id).collect();
     let directory: Vec<_> = available.iter().filter_map(entry_id).collect();
     let desktop_unsupported: std::collections::BTreeSet<_> = configured.iter().map(String::as_str).chain(directory.iter().copied())
         .filter(|id| unavailable_in_picker(id, classic)).collect();
@@ -610,6 +633,32 @@ fn view_for_picker(identity: &str, current: &Value, available: &[Value], classic
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sonnet_first_only_for_native_seeds_or_explicit_reset() {
+        let rows = vec![
+            json!({"name":"claude-fable-5","isFamilyDefault":true}),
+            json!({"name":"gemini-4-neon","_candidate":true}),
+            json!("claude-opus-5-5"),
+            json!({"name":"claude-sonnet-5-5","supports1m":true}),
+        ];
+        assert_eq!(default_entries(&rows), json!([rows[3], rows[0], rows[2]]));
+        assert_eq!(default_entries(&rows[..3]), json!([rows[0], rows[2]]));
+        assert_eq!(
+            view("a", &json!({}), &rows)["native"][0],
+            "claude-sonnet-5-5"
+        );
+        let custom = json!({"inferenceModels":[rows[0],rows[3]]});
+        assert_eq!(view("a", &custom, &rows)["configured"][0], "claude-fable-5");
+        assert!(explicit_preference(
+            &custom,
+            &json!({"applied":custom,"preferred":"claude-fable-5"})
+        ));
+        assert!(!explicit_preference(&custom, &Value::Null));
+        let mut reset = vec![json!("claude-fable-5"), json!("claude-sonnet-5-5")];
+        prefer_sonnet(&mut reset);
+        assert_eq!(reset[0], "claude-sonnet-5-5");
+    }
+
     use super::*;
 
     #[test]
@@ -649,12 +698,14 @@ mod tests {
     }
 
     #[test]
-    fn mixed_picker_preserves_native_order_and_can_append_arbitrary_messages_models() {
+    fn mixed_picker_prefers_sonnet_and_can_append_arbitrary_messages_models() {
         let ids = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5",
             "gemini-4-neon", "glm-5.3-flash", "gpt-6.2-astra"];
         let directory = read_directory(|_| Ok(json!({"has_more":false,
             "data":ids.iter().map(|id|json!({"type":"model","id":id})).collect::<Vec<_>>()}))).unwrap();
         let mut entries = default_entries(&directory).as_array().unwrap().clone();
+        let mut ids = ids;
+        ids.swap(0, 1); // Fresh selection promotes Sonnet, preserving the rest of the directory.
         assert_eq!(entries.iter().filter_map(entry_id).collect::<Vec<_>>(), ids[..3]);
         for id in &ids[3..] {
             let wire = picker_route(id, true, true).unwrap();

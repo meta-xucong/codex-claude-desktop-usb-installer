@@ -1332,7 +1332,7 @@ unsafe fn handle_worker_event(_hwnd: HWND) {
                 match &result.registration {
                     Ok(value) => {
                         let activation = activation_status_text(value);
-                        state.status_text = format!("VPS授权同步完成：{activation}");
+                        state.status_text = format!("VPS 授权：{activation}");
                         state.last_result = Some(format!(
                             "VPS授权：{}\n安装编号：{}\n404token 编号：{}\n状态版本：{}\n错误：{}\n许可证摘要：{}\n登记声明摘要：{}",
                             activation_status(value),
@@ -1878,7 +1878,7 @@ fn activation_status_text(value: &Value) -> String {
         "revoked" => "已作废，未重新激活".to_string(),
         "conflict" => "安装编号冲突，未覆盖".to_string(),
         _ => format!(
-            "尚未确认激活：{}",
+            "U 盘已签名，授权登记待同步。{}",
             value
                 .get("activationError")
                 .and_then(Value::as_str)

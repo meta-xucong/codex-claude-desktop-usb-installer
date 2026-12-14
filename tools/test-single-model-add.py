@@ -32,7 +32,8 @@ class Gateway(BaseHTTPRequestHandler):
         model = body.get("model")
         prior = self.server.calls
         message = self.path == "/v1/messages" and model == CLAUDE and body.get("stream") is True and self.headers.get("anthropic-version") == "2023-06-01"
-        response = self.path == "/v1/responses" and model == CODEX and body.get("reasoning", {}).get("effort") == "medium"
+        response = (self.path == "/v1/responses" and model == CODEX and body.get("stream") is True
+                    and body.get("reasoning", {}).get("effort") == "medium")
         accepted = (message or response) and model not in [row["model"] for row in prior] and self.headers.get("Authorization") == "Bearer fixture-only"
         status = 200 if accepted else 400
         request_id = f"req-local-{len(prior) + 1}"
@@ -52,9 +53,11 @@ class Gateway(BaseHTTPRequestHandler):
             ]
             payload = "".join(f"data: {json.dumps(event)}\n\n" for event in events).encode()
         else:
-            payload = json.dumps({"id": "resp-local", "model": model, "status": "completed", "output": [
+            kind = "text/event-stream"
+            response = {"id": "resp-local", "model": model, "status": "completed", "output": [
                 {"id": "msg-local", "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "OK"}]}
-            ]}).encode()
+            ]}
+            payload = f"data: {json.dumps({'type': 'response.completed', 'response': response})}\n\n".encode()
         self.send_response(status)
         self.send_header("content-type", kind)
         self.send_header("x-request-id", request_id)

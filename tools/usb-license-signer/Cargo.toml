@@ -13,6 +13,7 @@ base64 = "0.23"
 codex-usb-license = { path = "../../crates/codex-usb-license" }
 ed25519-dalek = "3"
 getrandom = "0.3"
+hyper = "1"
 quick-xml = "0.38"
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23.42", default-features = false, features = ["ring", "std", "tls12"] }

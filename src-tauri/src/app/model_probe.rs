@@ -321,11 +321,7 @@ impl<'a> ProbeClient<'a> {
             .and_then(|value| {
                 // Preserve only the opaque correlation ID when validation fails.
                 diag.response(value.get("id").and_then(Value::as_str));
-                if stage == "reasoning-effort" {
-                    validate_effort_probe_response(&value, model)?;
-                } else {
-                    validate_response(&value, model)?;
-                }
+                validate_response(&value, model)?;
                 Ok(value)
             });
         match &result {
@@ -361,10 +357,13 @@ impl<'a> ProbeClient<'a> {
     /// Send one bounded text challenge and require an exact echo. This is the
     /// only generation request used by the selective catalog quick test.
     pub async fn quick_text(&self, model: &str, token: &str) -> Result<(), ProbeError> {
-        self.text(model, token, None, false).await.map(|_| ())
+        let input = format!("Remember this token for later turns. Reply exactly {token}");
+        let mut body = text_probe_request_body(model, &input, None, false);
+        body["stream"] = json!(true);
+        self.text_stream(model, &body, "text", Some(token)).await
     }
     /// Send one bounded text challenge with an explicit Codex reasoning effort.
-    /// HTTP 400 is classified as a route rejection; all other failures remain unknown.
+    /// Only an explicit unsupported-effort error rules out the selected level.
     pub async fn quick_text_with_effort(
         &self,
         model: &str,
@@ -378,16 +377,53 @@ impl<'a> ProbeClient<'a> {
         // reasoning routes as unknown when their output wording differs.
         let mut connect_retry_used = false;
         loop {
-            match self.response(model, body.clone(), "reasoning-effort").await {
+            match self.text_stream(model, &body, "reasoning-effort", None).await {
                 Err(error) if should_retry_connect(error, connect_retry_used) => {
                     connect_retry_used = true;
                     self.check()?;
                     tokio::time::sleep(Duration::from_millis(120)).await;
                     self.check()?;
                 }
-                result => return result.map(|_| ()),
+                result => return result,
             }
         }
+    }
+
+    async fn receive_stream(
+        &self,
+        body: &Value,
+        diag: &mut ProtocolDiagnostic,
+    ) -> Result<Vec<u8>, ProbeError> {
+        self.receive(
+            self.client
+                .post(self.endpoint("responses")?)
+                .bearer_auth(self.api_key)
+                .header(reqwest::header::ACCEPT, "text/event-stream")
+                .json(body)
+                .timeout(self.timeouts.generation),
+            diag,
+            Some("text/event-stream"),
+        )
+        .await
+    }
+
+    async fn text_stream(
+        &self,
+        model: &str,
+        body: &Value,
+        stage: &'static str,
+        expected: Option<&str>,
+    ) -> Result<(), ProbeError> {
+        let mut diag = self.diagnostic(stage, Some(model));
+        let bytes = self.receive_stream(body, &mut diag).await?;
+        let result = completed_text_stream(&bytes, model, &mut diag).and_then(|value| {
+            expected.map_or(Ok(()), |token| require_text(&value, token))
+        });
+        if let Err(error) = result {
+            diag.fail(error);
+        }
+        diag.record();
+        result
     }
     async fn tool_start(
         &self,
@@ -459,17 +495,7 @@ impl<'a> ProbeClient<'a> {
             "input":format!("Call codex_usb_echo exactly once with token {token}."),
             "tools":[echo_tool()],"tool_choice":{"type":"function","name":"codex_usb_echo"}});
         let mut diag = self.diagnostic("stream", Some(model));
-        let bytes = self
-            .receive(
-                self.client
-                    .post(self.endpoint("responses")?)
-                    .bearer_auth(self.api_key)
-                    .json(&body)
-                    .timeout(self.timeouts.generation),
-                &mut diag,
-                Some("text/event-stream"),
-            )
-            .await?;
+        let bytes = self.receive_stream(&body, &mut diag).await?;
         let result = validate_stream(&bytes, model, token, &mut diag);
         if let Err(error) = result {
             diag.fail(error);
@@ -585,7 +611,7 @@ fn reasoning_effort_request_body(model: &str, token: &str, effort: &str) -> Valu
     json!({
         "model": model,
         "input": format!("Reply exactly {token} and nothing else."),
-        "stream": false,
+        "stream": true,
         "store": false,
         "max_output_tokens": 1024,
         "reasoning": {"effort": effort}
@@ -607,7 +633,10 @@ fn is_unsupported_reasoning_effort(status: u16, body: &[u8]) -> bool {
     let Ok(value) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
-    let error = value.get("error").unwrap_or(&value);
+    is_unsupported_effort_error(value.get("error").unwrap_or(&value))
+}
+
+fn is_unsupported_effort_error(error: &Value) -> bool {
     let code = error
         .get("code")
         .and_then(Value::as_str)
@@ -716,7 +745,7 @@ fn validate_response(value: &Value, model: &str) -> Result<(), ProbeError> {
     }
     Ok(())
 }
-fn validate_effort_probe_response(value: &Value, model: &str) -> Result<(), ProbeError> {
+fn validate_text_completion(value: &Value, model: &str) -> Result<(), ProbeError> {
     response_id(value)?;
     if value.get("model").and_then(Value::as_str) != Some(model)
         || value.get("error").is_some_and(|v| !v.is_null())
@@ -866,17 +895,93 @@ struct StreamCall {
     arguments_done: bool,
     item_done: bool,
 }
+fn sse_text(bytes: &[u8]) -> Result<String, ProbeError> {
+    let raw = std::str::from_utf8(bytes).map_err(|_| ProbeError::InvalidStream)?;
+    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
+    if !text.ends_with("\n\n") {
+        return Err(ProbeError::InvalidStream);
+    }
+    Ok(text)
+}
+
+fn sse_data(frame: &str) -> Option<(Option<&str>, String)> {
+    let mut name = None;
+    let mut data = Vec::new();
+    for line in frame.lines() {
+        if let Some(value) = line.strip_prefix("event:") {
+            name = Some(value.trim());
+        }
+        if let Some(value) = line.strip_prefix("data:") {
+            data.push(value.strip_prefix(' ').unwrap_or(value));
+        }
+    }
+    (!data.is_empty()).then(|| (name, data.join("\n")))
+}
+
+fn completed_text_stream(
+    bytes: &[u8],
+    model: &str,
+    diag: &mut ProtocolDiagnostic,
+) -> Result<Value, ProbeError> {
+    let text = sse_text(bytes)?;
+    let mut started_id = None;
+    let mut completed = None;
+    let mut done = false;
+    for (name, data) in text.split("\n\n").filter_map(sse_data) {
+        if completed.is_some() {
+            if data == "[DONE]" && !done {
+                done = true;
+                continue;
+            }
+            return Err(ProbeError::InvalidStream);
+        }
+        let mut event: Value = serde_json::from_str(&data).map_err(|_| ProbeError::InvalidStream)?;
+        let kind = event["type"].as_str().ok_or(ProbeError::InvalidStream)?;
+        if name.is_some_and(|name| name != kind) {
+            return Err(ProbeError::InvalidStream);
+        }
+        match kind {
+            "response.created" => {
+                let id = response_id(&event["response"])?;
+                if started_id.replace(id.to_owned()).is_some() {
+                    return Err(ProbeError::InvalidStream);
+                }
+                diag.response(Some(id));
+            }
+            "response.completed" => {
+                let value = event["response"].take();
+                let id = response_id(&value)?;
+                diag.response(Some(id));
+                if started_id.as_deref().is_some_and(|initial| initial != id) {
+                    return Err(ProbeError::InvalidStream);
+                }
+                validate_text_completion(&value, model)?;
+                completed = Some(value);
+            }
+            "response.incomplete" => return Err(ProbeError::Incomplete),
+            "response.failed" | "error" => {
+                let error = event
+                    .get("error")
+                    .or_else(|| event["response"].get("error"))
+                    .unwrap_or(&event);
+                if is_unsupported_effort_error(error) {
+                    return Err(ProbeError::UnsupportedEffort);
+                }
+                return Err(ProbeError::InvalidStream);
+            }
+            _ => {}
+        }
+    }
+    completed.ok_or(ProbeError::InvalidStream)
+}
+
 fn validate_stream(
     bytes: &[u8],
     model: &str,
     token: &str,
     diag: &mut ProtocolDiagnostic,
 ) -> Result<(), ProbeError> {
-    let raw = std::str::from_utf8(bytes).map_err(|_| ProbeError::InvalidStream)?;
-    let text = raw.replace("\r\n", "\n").replace('\r', "\n");
-    if !text.ends_with("\n\n") {
-        return Err(ProbeError::InvalidStream);
-    }
+    let text = sse_text(bytes)?;
     let mut phase = 0_u8;
     let mut response = String::new();
     let mut last_sequence = None;
@@ -885,27 +990,10 @@ fn validate_stream(
     let mut seen_output_indices = BTreeSet::new();
     let mut seen_item_ids = BTreeSet::new();
     let mut transport_done = false;
-    for frame in text.split("\n\n") {
-        let mut name = None;
-        let mut data = Vec::new();
-        for line in frame.lines() {
-            if line.starts_with(':') {
-                continue;
-            }
-            if let Some(value) = line.strip_prefix("event:") {
-                name = Some(value.trim());
-            }
-            if let Some(value) = line.strip_prefix("data:") {
-                data.push(value.strip_prefix(' ').unwrap_or(value));
-            }
-        }
-        if data.is_empty() {
-            continue;
-        }
+    for (name, data) in text.split("\n\n").filter_map(sse_data) {
         if transport_done {
             return Err(ProbeError::InvalidStream);
         }
-        let data = data.join("\n");
         if data == "[DONE]" {
             if phase != 3 {
                 return Err(ProbeError::InvalidStream);
@@ -1140,7 +1228,7 @@ mod tests {
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["max_output_tokens"], 1024);
         assert_eq!(body["store"], false);
-        assert_eq!(body["stream"], false);
+        assert_eq!(body["stream"], true);
         assert!(body["input"].as_str().unwrap().contains("challenge"));
     }
 
@@ -1214,7 +1302,7 @@ mod tests {
             "output":[]
         });
         assert_eq!(
-            validate_effort_probe_response(&response, "vendor/model"),
+            validate_text_completion(&response, "vendor/model"),
             Err(ProbeError::Incomplete)
         );
     }
@@ -1259,14 +1347,15 @@ mod tests {
                 .unwrap()
                 + 4;
             let headers = String::from_utf8_lossy(&request[..body_start]);
-            let response_body = serde_json::to_vec(&json!({
+            let response = json!({
                 "id":"resp-fixture",
                 "model":"vendor/model",
                 "status":"completed",
                 "output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"A completed response is enough to confirm that the route accepted this effort."}]}]
-            })).unwrap();
+            });
+            let response_body = encoded(&[json!({"type":"response.completed","response":response})]);
             write!(stream,
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                 response_body.len()
             ).unwrap();
             stream.write_all(&response_body).unwrap();
@@ -1293,9 +1382,67 @@ mod tests {
         assert!(headers
             .to_ascii_lowercase()
             .contains("authorization: bearer fixture-key"));
+        assert!(headers
+            .to_ascii_lowercase()
+            .contains("accept: text/event-stream"));
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["max_output_tokens"], 1024);
         assert_eq!(body["store"], false);
+        assert_eq!(body["stream"], true);
+    }
+
+    #[test]
+    fn text_stream_requires_a_complete_reply_from_the_requested_model() {
+        let model = "gpt-6.3-astra";
+        let start = json!({"type":"response.created","response":{"id":"resp-fixture"}});
+        let delta = json!({"type":"response.output_text.delta","delta":"OK"});
+        let end = json!({"type":"response.completed","response":{
+            "id":"resp-fixture","model":model,"status":"completed","output":[]
+        }});
+        let decode = |bytes: &[u8]| {
+            completed_text_stream(bytes, model, &mut ProtocolDiagnostic::new("fixture", None))
+        };
+        let mut valid = encoded(&[start.clone(), delta.clone(), end.clone()]);
+        valid.extend_from_slice(b"data: [DONE]\n\n");
+        assert!(decode(&valid).is_ok());
+        assert_eq!(
+            decode(&encoded(&[start.clone(), delta])),
+            Err(ProbeError::InvalidStream)
+        );
+        assert!(decode(b"data: [DONE]\n\n").is_err());
+        assert_eq!(
+            decode(&encoded(&[start.clone(), json!({"type":"response.incomplete"})])),
+            Err(ProbeError::Incomplete)
+        );
+        assert!(decode(&encoded(&[
+            start.clone(),
+            json!({"type":"response.failed"}),
+            end.clone(),
+        ]))
+        .is_err());
+        assert!(decode(&encoded(&[start.clone(), end.clone(), json!({"type":"error"})]))
+            .is_err());
+        let mut wrong_model = end.clone();
+        wrong_model["response"]["model"] = json!("gpt-6.2-astra");
+        assert!(decode(&encoded(&[start.clone(), wrong_model])).is_err());
+        let mut wrong_id = end;
+        wrong_id["response"]["id"] = json!("resp-other");
+        assert!(decode(&encoded(&[start, wrong_id])).is_err());
+    }
+
+    #[test]
+    fn only_an_explicit_stream_error_marks_a_reasoning_level_unsupported() {
+        let mut diag = ProtocolDiagnostic::new("fixture", None);
+        let unsupported = json!({"type":"error","code":"unsupported_value","param":"reasoning.effort"});
+        let generic = json!({"type":"error","message":"request rejected"});
+        assert_eq!(
+            completed_text_stream(&encoded(&[unsupported]), "vendor/model", &mut diag),
+            Err(ProbeError::UnsupportedEffort)
+        );
+        assert_eq!(
+            completed_text_stream(&encoded(&[generic]), "vendor/model", &mut diag),
+            Err(ProbeError::InvalidStream)
+        );
     }
 
     #[tokio::test]

@@ -483,9 +483,7 @@ fn configure_windows_browser_accelerators(
         }
     });
     if let Err(error) = callback_result {
-        let detail = format!("failed to schedule WebView2 safety gate window={label}: {error}");
-        log::error!("{detail}");
-        show_windows_startup_error(&detail);
+        log::error!("failed to schedule WebView2 safety gate window={label}: {error}");
         return Err(error);
     }
     Ok(())
@@ -688,6 +686,9 @@ fn frontend_ready(
             "frontend-ready"
         };
         restore_main_window(&app, reason);
+        if !ready.degraded && app.get_webview_window("main").is_some() {
+            crate::app::usb_manager_update::notify(1);
+        }
     }
     for event in ready.pending {
         emit_shell_event(&app, &event);
@@ -803,6 +804,11 @@ pub fn run() {
         crate::app::usb_guard::run_guard_cli();
         return;
     }
+    #[cfg(windows)]
+    if let Err(reason) = crate::app::usb_manager_update::attach() {
+        crate::app::runtime::show_startup_error(&reason);
+        return;
+    }
     // The diagnostic binary is only valid as a manager inside a USB bundle.
     // Never let the debug-enabled build fall through to the ordinary local
     // manager path, where USB authorization would intentionally be absent.
@@ -839,8 +845,9 @@ pub fn run() {
     // lease creation and any automatic launch. A formal USB binary therefore
     // cannot perform prerequisite or recovery writes on an unlicensed medium.
     let preflight_start = std::time::Instant::now();
+    let mut preflight_license = None;
     #[allow(unused_mut)]
-    let mut usb_startup = match crate::app::usb_guard::startup_preflight() {
+    let mut usb_startup = match crate::app::usb_guard::startup_preflight(&mut preflight_license) {
         Ok(result) => result,
         Err(error) => {
             eprintln!("USB signed startup preflight failed: {error}");
@@ -856,7 +863,7 @@ pub fn run() {
     if usb_startup.is_integrity_pending()
         && (!crate::app::runtime::webview2_runtime_ready() || !crate::app::runtime::runtime_ready())
     {
-        usb_startup = match crate::app::usb_guard::complete_startup_preflight() {
+        usb_startup = match crate::app::usb_guard::complete_startup_preflight(&mut preflight_license) {
             Ok(result) => result,
             Err(error) => {
                 eprintln!("USB signed startup preflight failed: {error}");
@@ -887,7 +894,7 @@ pub fn run() {
     }
     #[cfg(target_os = "windows")]
     if !usb_authorization_blocked {
-        if let Ok(executable) = std::env::current_exe() {
+        if let Ok(executable) = crate::app::usb_manager_update::resource_exe() {
             // Raw USB EXEs bypass the normal NSIS prerequisite installer. Check
             // WebView2 BEFORE creating Tauri; otherwise a clean Win10 machine has
             // no UI in which to show a useful failure. Both installers are offline
@@ -961,37 +968,7 @@ pub fn run() {
             }
         }));
     }
-    builder
-        .plugin(
-            tauri_plugin_log::Builder::new()
-                .targets([
-                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::Stdout),
-                    tauri_plugin_log::Target::new(tauri_plugin_log::TargetKind::LogDir {
-                        file_name: Some("codex-app-manager".to_string()),
-                    }),
-                ])
-                .level(if cfg!(debug_assertions) {
-                    log::LevelFilter::Debug
-                } else {
-                    log::LevelFilter::Info
-                })
-                .level_for("tao", log::LevelFilter::Warn)
-                .level_for("wry", log::LevelFilter::Warn)
-                .max_file_size(crate::app::logging::MAX_LOG_FILE_BYTES)
-                .rotation_strategy(tauri_plugin_log::RotationStrategy::KeepAll)
-                .timezone_strategy(tauri_plugin_log::TimezoneStrategy::UseLocal)
-                .format(|out, message, record| {
-                    out.finish(format_args!(
-                        "[{}] [{}] [{}:{}] {}",
-                        record.level(),
-                        record.target(),
-                        record.file().unwrap_or("?"),
-                        record.line().unwrap_or(0),
-                        message
-                    ))
-                })
-                .build(),
-        )
+    let built = builder
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
         .plugin(tauri_plugin_dialog::init())
@@ -1025,6 +1002,9 @@ pub fn run() {
             commands::mac_discard_download,
             commands::mac_launch_codex,
             commands::mac_uninstall,
+            commands::usb_manager_check,
+            commands::usb_manager_apply,
+            commands::usb_manager_cancel,
             commands::manager_check_update,
             commands::manager_install_update,
             commands::payload_check_codex,
@@ -1119,7 +1099,9 @@ pub fn run() {
             commands::log_frontend_error,
         ])
         .setup(move |app| {
-            build_main_window(app)?;
+            build_main_window(app).inspect_err(|error| {
+                report_startup_error("创建管理器主窗口失败", error);
+            })?;
             #[cfg(target_os = "macos")]
             install_macos_menu(app.handle(), NativeLocale::En)?;
             log::info!(
@@ -1151,7 +1133,7 @@ pub fn run() {
                 // this worker remains the only place that creates the lease,
                 // starts recovery, or enables any protected action.
                 #[cfg(target_os = "windows")]
-                let usb_startup_ready = match crate::app::usb_guard::start_for_manager_on_open() {
+                let usb_startup_ready = match crate::app::usb_guard::start_for_manager_on_open(preflight_license) {
                     Ok(status) => {
                         let ready = !crate::app::usb_guard::guard_required()
                             || status.codex_allowed;
@@ -1174,6 +1156,7 @@ pub fn run() {
                 #[cfg(not(target_os = "windows"))]
                 let usb_startup_ready = true;
 
+                crate::app::usb_manager_update::notify(if usb_startup_ready { 2 } else { 4 });
                 if !usb_startup_ready {
                     log::warn!(
                         "USB Codex authorization is not ready; skipped startup recovery and staging cleanup"
@@ -1385,11 +1368,21 @@ pub fn run() {
             {
                 tauri::generate_context!()
             }
-        })
-        .expect("failed to build Codex App Manager")
-        // Cmd+Q (and any other app-level quit) lands as ExitRequested rather than
-        // a window CloseRequested — gate it with the same phase-aware policy.
-        .run(|app, event| {
+        });
+    let app = match built {
+        Ok(app) => app,
+        Err(error) => {
+            report_startup_error("初始化管理器失败", &error);
+            std::process::exit(1);
+        }
+    };
+    if let Err(error) = crate::app::logging::install(app.handle()) {
+        report_startup_error("初始化管理器日志失败", &error);
+        std::process::exit(1);
+    }
+    // Cmd+Q (and any other app-level quit) lands as ExitRequested rather than
+    // a window CloseRequested — gate it with the same phase-aware policy.
+    app.run(|app, event| {
             if let RunEvent::ExitRequested { api, .. } = event {
                 log::info!("application exit requested pid={}", std::process::id());
                 let policy = quit_policy_for(app);
@@ -1402,6 +1395,12 @@ pub fn run() {
                 log::info!("manager event loop exiting pid={} unix_ms={}", std::process::id(), crate::app::usb_guard::now_ms());
             }
         });
+}
+
+fn report_startup_error(stage: &str, error: &tauri::Error) {
+    let message = format!("{stage}。\n{error}");
+    log::error!("{message}");
+    crate::app::runtime::show_startup_error(&message);
 }
 
 #[cfg(test)]

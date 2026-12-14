@@ -5594,6 +5594,19 @@ pub fn try_focus_live_usb_session<E>(
 where
     E: From<EngineError>,
 {
+    with_live_usb_session(root, home, authorize, |_| Ok(true))
+}
+
+#[cfg(windows)]
+fn with_live_usb_session<E>(
+    root: &Path,
+    home: &Path,
+    authorize: impl FnOnce() -> Result<(), E>,
+    act: impl FnOnce(&ManagedPortableLaunch) -> Result<bool, E>,
+) -> Result<bool, E>
+where
+    E: From<EngineError>,
+{
     let mut tracked = MANAGED_PORTABLE_LAUNCH
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -5619,10 +5632,84 @@ where
     {
         return Ok(false);
     }
-    Ok(matches!(
-        focus_live_tracked_window(previous)?,
-        PriorManagedLaunch::Reused(_)
-    ))
+    if matches!(focus_live_tracked_window(previous)?, PriorManagedLaunch::Reused(_)) {
+        return act(previous);
+    }
+    Ok(false)
+}
+
+/// Deliver Codex's new-chat draft to the Electron instance this manager owns.
+/// The normal Windows protocol handler can select a system app or start a new
+/// process, so use only the owned process's existing message window.
+#[cfg(windows)]
+pub fn handoff_usb_skillpod_draft<E>(
+    root: &Path,
+    home: &Path,
+    project: &Path,
+    link: &str,
+    authorize: impl FnOnce() -> Result<(), E>,
+) -> Result<bool, E>
+where
+    E: From<EngineError>,
+{
+    use std::{os::windows::ffi::OsStrExt, ptr::null};
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        AllowSetForegroundWindow, FindWindowExW, GetWindowTextLengthW, GetWindowThreadProcessId,
+        SendMessageTimeoutW, HWND_MESSAGE, SMTO_ABORTIFHUNG, SMTO_ERRORONEXIT, WM_COPYDATA,
+    };
+
+    with_live_usb_session(root, home, authorize, |previous| {
+        let pid = previous.child.id();
+        let class: Vec<u16> = "Chrome_MessageWindow\0".encode_utf16().collect();
+        let mut after = std::ptr::null_mut();
+        let mut target: HWND = std::ptr::null_mut();
+        loop {
+            let window = unsafe { FindWindowExW(HWND_MESSAGE, after, class.as_ptr(), null()) };
+            if window.is_null() {
+                break;
+            }
+            after = window;
+            let mut owner = 0;
+            unsafe { GetWindowThreadProcessId(window, &mut owner) };
+            if owner == pid && unsafe { GetWindowTextLengthW(window) } > 0 {
+                if !target.is_null() {
+                    return Ok(false);
+                }
+                target = window;
+            }
+        }
+        if target.is_null() {
+            return Ok(false);
+        }
+
+        // Chromium's Windows ProcessSingleton START frame consists of the
+        // marker, working directory, and Windows command line in UTF-16.
+        let Some(exe) = previous.exe.to_str() else {
+            return Ok(false);
+        };
+        let command = format!(r#""{exe}" --single-argument "{link}""#);
+        let mut payload: Vec<u16> = "START\0".encode_utf16().collect();
+        payload.extend(project.as_os_str().encode_wide());
+        payload.push(0);
+        payload.extend(command.encode_utf16());
+        payload.extend([0, 0]);
+        let mut data = COPYDATASTRUCT {
+            dwData: 0,
+            cbData: (payload.len() * std::mem::size_of::<u16>()) as u32,
+            lpData: payload.as_mut_ptr().cast(),
+        };
+        let mut result = 0;
+        let sent = unsafe {
+            AllowSetForegroundWindow(pid);
+            SendMessageTimeoutW(
+                target, WM_COPYDATA, 0, (&mut data as *mut COPYDATASTRUCT) as isize,
+                SMTO_ABORTIFHUNG | SMTO_ERRORONEXIT, 2500, &mut result,
+            )
+        };
+        Ok(sent != 0 && result != 0)
+    })
 }
 
 /// Ordinary Launch with a saved theme may otherwise restart Codex to reapply
