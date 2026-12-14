@@ -362,12 +362,6 @@ pub(super) fn current_pipe_for(root: &Path) -> Result<String, String> {
 }
 
 #[cfg(windows)]
-pub(super) fn manager_is_desktop_user() -> Result<bool, String> {
-    let manager = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
-    Ok(process_user_sid(manager)? == shell_user_sid(current_session_id()?)?)
-}
-
-#[cfg(windows)]
 fn current_session_id() -> Result<u32, String> {
     use windows_sys::Win32::System::RemoteDesktop::ProcessIdToSessionId;
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;

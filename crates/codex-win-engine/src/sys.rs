@@ -1703,7 +1703,7 @@ function Assert-CodexBackupStillMatches($package, [string]$backup, [string]$auth
   $family = [string]$package.PackageFamilyName
   $base = Join-Path (Join-Path $env:LOCALAPPDATA 'CodexAppxDataBackups') $family
   $fullBackup = [IO.Path]::GetFullPath($backup).TrimEnd('\')
-  if ([IO.Path]::GetDirectoryName($fullBackup) -ine $base -or
+  if ([IO.Path]::GetDirectoryName($fullBackup) -ine [IO.Path]::GetFullPath($base) -or
       [IO.Path]::GetFileName($fullBackup) -notmatch '^[0-9a-f]{32}$') { throw 'Backup recheck path is outside the exact package backup store' }
   Assert-CodexBackupNoLinkAncestors $fullBackup
   Assert-CodexBackupNoLinkAncestors ($fullBackup + '.manifest.json')
@@ -8971,8 +8971,9 @@ Get-CodexPackageDataPlacement 'E:\' | ConvertTo-Json -Depth 8 -Compress
 
     #[cfg(windows)]
     fn wpsystem_fixture_script(mode: &str) -> (std::path::PathBuf, String) {
+        // Leave room for the SID and package tree under the .NET Framework path limit.
         let root =
-            std::env::temp_dir().join(format!("codex-wpsystem-backup-{}", uuid::Uuid::new_v4()));
+            std::env::temp_dir().join(format!("cam-wp-{}", uuid::Uuid::new_v4().simple()));
         let local = root.join("local");
         let source = local.join("Packages").join("OpenAI.Codex_2p2nqsd0c76g0");
         std::fs::create_dir_all(&source).unwrap();
@@ -8983,7 +8984,7 @@ $env:LOCALAPPDATA = {local}
 $script:fixtureRoot = {root}
 $script:fixtureMode = {mode}
 $script:sourceRoot = {source}
-$script:sourceLink = Join-Path $script:sourceRoot 'AC'
+$script:sourceLink = [IO.Path]::GetFullPath((Join-Path $script:sourceRoot 'AC'))
 $script:volumeId = '\\?\Volume{{12345678-1111-2222-3333-444444444444}}\'
 $script:physicalVolumeRoot = Join-Path $script:fixtureRoot 'volume'
 $sid = [string][Security.Principal.WindowsIdentity]::GetCurrent().User.Value
@@ -9011,7 +9012,7 @@ function Get-Item {{
     return @{{ Attributes = [IO.FileAttributes]::Directory -bor [IO.FileAttributes]::ReparsePoint; PSIsContainer = $true }}
   }}
   $entry = Microsoft.PowerShell.Management\Get-Item -LiteralPath (Convert-FixturePath $LiteralPath) -Force -ErrorAction Stop
-  if ($LiteralPath -eq $script:sourceLink) {{
+  if ([IO.Path]::GetFullPath($LiteralPath) -eq $script:sourceLink) {{
     return @{{FullName=$script:sourceLink;Name='AC';PSIsContainer=$entry.PSIsContainer;Attributes=$entry.Attributes;LinkType=$entry.LinkType;Target=@($script:logicalTarget)}}
   }}
   $entry
@@ -9750,6 +9751,9 @@ $report = & {{ {production} }} | ConvertFrom-Json
     #[cfg(windows)]
     #[test]
     fn msix_uninstall_preserves_verified_recoverable_package_data() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::Storage::FileSystem::GetShortPathNameW;
+
         let root =
             std::env::temp_dir().join(format!("codex-data-backup-test-{}", uuid::Uuid::new_v4()));
         let source = root
@@ -9759,9 +9763,17 @@ $report = & {{ {production} }} | ConvertFrom-Json
         std::fs::create_dir_all(&source).unwrap();
         std::fs::write(source.join("profile #100%.json"), b"important user content").unwrap();
         let production = remove_msix_package_script(true);
+        // Match Windows profiles with an 8.3 alias. Volumes without aliases
+        // return the original spelling, and must preserve the same contents.
+        let path: Vec<_> = root.as_os_str().encode_wide().chain([0]).collect();
+        let mut short = vec![0; 32768];
+        let len = unsafe {
+            GetShortPathNameW(path.as_ptr(), short.as_mut_ptr(), short.len() as u32)
+        } as usize;
+        assert!(len > 0 && len < short.len());
         let script = format!(
             "{UNINSTALL_MOCKS}\n$env:LOCALAPPDATA = {}\n{production}",
-            ps_quote(&root.to_string_lossy())
+            ps_quote(&String::from_utf16(&short[..len]).unwrap())
         );
         let report: MsixRemoveReport =
             serde_json::from_str(&run_powershell_json(&script).unwrap()).unwrap();

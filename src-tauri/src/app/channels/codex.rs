@@ -866,7 +866,7 @@ fn resolve_relay_descriptor(
     base_url: &str, architecture: &str, descriptor: &RelayLatest,
 ) -> Result<ResolvedRelease, AppError> {
     let base_url = validate_relay_base_url(base_url)?;
-    validate_relay_descriptor(&descriptor)?;
+    validate_relay_descriptor(descriptor)?;
     if !descriptor.architecture.eq_ignore_ascii_case(architecture) {
         return Err(AppError::Engine(format!(
             "Codex relay 架构与当前目标不一致：{}",
@@ -3511,7 +3511,7 @@ fn check_with(
         if reactivation_reinstall {
             match usb_guard::require_signed_codex_reinstall_bundle_deferred("codex-payload-reinstall-check-lock-recheck")? {
                 usb_guard::ReinstallGateOutcome::Authorized(auth) => {
-                    ensure_check_identity(&initial, auth.into())?;
+                    ensure_check_identity(&initial, (*auth).into())?;
                     recover_pending_transactions(&ctx.bundle_root)?;
                 }
                 usb_guard::ReinstallGateOutcome::DeferredCleanup(request) => deferred_cleanup = Some(request),
@@ -3655,7 +3655,7 @@ fn require_reinstall_authorization_while_locked(
     deferred_cleanup: &mut Option<crate::app::usb_guard::DeferredRevocationCleanup>,
 ) -> Result<crate::app::usb_guard::SignedUsbAuthorization, AppError> {
     match crate::app::usb_guard::require_signed_codex_reinstall_bundle_deferred(phase)? {
-        crate::app::usb_guard::ReinstallGateOutcome::Authorized(authorization) => Ok(authorization),
+        crate::app::usb_guard::ReinstallGateOutcome::Authorized(authorization) => Ok(*authorization),
         crate::app::usb_guard::ReinstallGateOutcome::DeferredCleanup(request) => {
             *deferred_cleanup = Some(*request);
             Err(AppError::Engine(

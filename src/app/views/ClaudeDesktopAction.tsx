@@ -25,9 +25,10 @@ export function ClaudeDesktopAction({ disabled, busy, observing, updating, launc
   useEffect(() => { onState(state); return () => onState(null); }, [state, onState]);
   const [failure, setFailure] = useState<FailureSurface | null>(null);
   const generation = useRef(0);
+  const nextGeneration = useCallback(() => ++generation.current, []);
   const pending = useRef(false);
   const check = useCallback(async () => {
-    const id = ++generation.current;
+    const id = nextGeneration();
     setFailure(null);
     setState(null);
     try {
@@ -36,18 +37,18 @@ export function ClaudeDesktopAction({ disabled, busy, observing, updating, launc
     } catch (cause) {
       if (id === generation.current) setFailure(resolveFailure(cause, t));
     }
-  }, [t]);
+  }, [t, nextGeneration]);
   useEffect(() => {
     if (!observing) void check();
-    return () => { ++generation.current; };
-  }, [check, observing]);
+    return () => { nextGeneration(); };
+  }, [check, observing, nextGeneration]);
 
   async function open() {
     if (disabled || busy || pending.current) return;
     pending.current = true;
     onBusy(true);
     setFailure(null);
-    const id = ++generation.current;
+    const id = nextGeneration();
     let opening = false;
     try {
       const current = state ?? await managerApi.usbClaudeStatus();

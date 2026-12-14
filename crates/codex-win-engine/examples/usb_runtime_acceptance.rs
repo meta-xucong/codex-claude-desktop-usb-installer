@@ -75,6 +75,8 @@ fn main() -> Result<(), Box<dyn Error>> {
                 installed_at: None,
             };
             let report = engine::launch_codex_with_options(&installed, engine::LaunchOptions {
+                #[cfg(windows)]
+                usb_job: None,
                 disable_codex_self_updates: true,
                 usb_integrity_transaction: true,
                 require_usb_entry_overlay: true,

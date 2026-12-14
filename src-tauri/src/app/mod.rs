@@ -2,7 +2,8 @@ pub mod account;
 pub mod appx_volume;
 pub mod atomic_file;
 pub mod capability_pack;
-pub(crate) mod capability_config;
+#[cfg(test)]
+mod capability_config;
 // These manager paths are compiled for macOS CI but active only in the Windows USB build.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub mod ccswitch;

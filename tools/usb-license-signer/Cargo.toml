@@ -14,7 +14,7 @@ codex-usb-license = { path = "../../crates/codex-usb-license" }
 ed25519-dalek = "3"
 getrandom = "0.3"
 hyper = "1"
-quick-xml = "0.38"
+quick-xml = "0.41"
 reqwest = { version = "0.13.4", default-features = false, features = ["blocking", "json", "rustls-no-provider", "system-proxy"] }
 rustls = { version = "0.23.42", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1.0", features = ["derive"] }
@@ -24,7 +24,7 @@ thiserror = "2.0"
 url = "2.5"
 uuid = { version = "1", features = ["v4"] }
 zeroize = "1"
-zip = { version = "8", default-features = false, features = ["deflate"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61.2", features = [

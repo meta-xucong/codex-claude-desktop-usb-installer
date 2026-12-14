@@ -253,7 +253,7 @@ pub(crate) struct DeferredRevocationCleanup {
 
 #[derive(Debug, Clone)]
 pub(crate) enum ReinstallGateOutcome {
-    Authorized(SignedUsbAuthorization),
+    Authorized(Box<SignedUsbAuthorization>),
     DeferredCleanup(Box<DeferredRevocationCleanup>),
 }
 
@@ -1405,7 +1405,7 @@ pub fn require_signed_codex_reinstall_bundle(
     phase: &str,
 ) -> Result<SignedUsbAuthorization, AppError> {
     match require_signed_codex_reinstall_bundle_deferred(phase)? {
-        ReinstallGateOutcome::Authorized(authorization) => Ok(authorization),
+        ReinstallGateOutcome::Authorized(authorization) => Ok(*authorization),
         ReinstallGateOutcome::DeferredCleanup(request) => (*request).cleanup_and_reject(),
     }
 }
@@ -1545,7 +1545,7 @@ fn validate_signed_codex_reinstall_state(phase: &str) -> Result<ReinstallGateOut
         )));
     }
     let license_digest = license_digest(&bundle_root)?;
-    Ok(ReinstallGateOutcome::Authorized(SignedUsbAuthorization {
+    Ok(ReinstallGateOutcome::Authorized(Box::new(SignedUsbAuthorization {
         lease_id: None,
         bundle_root: bundle_root.clone(),
         codex_root: usb_codex_root(&bundle_root),
@@ -1555,7 +1555,7 @@ fn validate_signed_codex_reinstall_state(phase: &str) -> Result<ReinstallGateOut
         key_id: license.key_id.unwrap_or_default(),
         license_digest,
         checked_at_ms: now_ms(),
-    }))
+    })))
 }
 
 /// Re-authorize a pending reactivation updater transaction before it may
@@ -5152,7 +5152,7 @@ fn acquire_guard_lock() -> Result<File, AppError> {
 
 #[cfg(target_os = "windows")]
 fn acquire_guard_lock_at(path: &Path, expected_exe: &Path) -> Result<File, AppError> {
-    if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(&path) {
+    if let Ok(mut file) = OpenOptions::new().write(true).create_new(true).open(path) {
         file.write_all(std::process::id().to_string().as_bytes())
             .map_err(|error| engine(format!("写入看门狗锁失败: {error}")))?;
         file.flush()
@@ -5166,7 +5166,7 @@ fn acquire_guard_lock_at(path: &Path, expected_exe: &Path) -> Result<File, AppEr
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
+            .open(path)
             .map_err(|error| engine(format!("获取看门狗锁失败: {error}")))?;
         file.write_all(std::process::id().to_string().as_bytes())
             .map_err(|error| engine(format!("写入看门狗锁失败: {error}")))?;

@@ -649,7 +649,10 @@ fn verify_msix_payload(
         let mut entry = archive
             .by_index(index)
             .map_err(|error| SignerError::bundle(format!("reading MSIX entry failed: {error}")))?;
-        let entry_name = entry.name().to_string();
+        let entry_name = entry
+            .name()
+            .map_err(|error| SignerError::bundle(format!("reading MSIX entry name failed: {error}")))?
+            .into_owned();
         if entry_name == "AppxManifest.xml" {
             if manifest_bytes.is_some() {
                 return Err(SignerError::bundle(
@@ -769,7 +772,7 @@ fn xml_attribute(start: &BytesStart<'_>, name: &[u8]) -> Result<String, SignerEr
             SignerError::bundle(format!("MSIX XML attribute parse failed: {error}"))
         })?;
         if local_name(attribute.key.as_ref()) == name {
-            let value = attribute.unescape_value().map_err(|error| {
+            let value = attribute.normalized_value(quick_xml::XmlVersion::Implicit1_0).map_err(|error| {
                 SignerError::bundle(format!("MSIX XML attribute decode failed: {error}"))
             })?;
             return Ok(value.into_owned());

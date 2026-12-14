@@ -71,7 +71,7 @@ const READY_MAIN_WINDOW: windows_sys::core::PCWSTR =
     windows_sys::core::w!("CodexUsbInstaller.ReadyMain.v1");
 
 #[cfg(target_os = "windows")]
-pub fn mark_ready_main_window(hwnd: windows_sys::Win32::Foundation::HWND) -> std::io::Result<()> {
+pub(crate) fn mark_ready_main_window(hwnd: windows_sys::Win32::Foundation::HWND) -> std::io::Result<()> {
     use windows_sys::Win32::UI::WindowsAndMessaging::SetPropW;
     // The marker is a sentinel, never a pointer to process memory.
     if unsafe { SetPropW(hwnd, READY_MAIN_WINDOW, 1usize as _) } == 0 {

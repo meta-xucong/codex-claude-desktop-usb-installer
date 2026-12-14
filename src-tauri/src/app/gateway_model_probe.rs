@@ -210,7 +210,6 @@ pub(crate) fn begin_management_run(request_id: &str) -> Result<ActiveRun, AppErr
 fn mock_add_commit_boundary(
     active: &ActiveRun,
     proof_id: &str,
-    model_id: &str,
     base: &str,
     binding: &codex_usb_license::UsbAccountBinding,
     api_key: &str,
@@ -226,7 +225,7 @@ fn mock_add_commit_boundary(
     if consume_connectivity_proof(
         proof_id,
         &active.request_id,
-        model_id,
+        "vendor/model-latest",
         TARGET_PROVIDER_ID,
         base,
         binding,
@@ -459,7 +458,7 @@ pub(crate) fn consume_connectivity_proof(
         && ticket.base == base
         && ticket.binding_digest == binding_digest(binding, base)
         && ticket.credential_digest == digest_hex(api_key.as_bytes())
-        && catalog_digest.map_or(true, |digest| ticket.catalog_digest == digest);
+        && catalog_digest.is_none_or(|digest| ticket.catalog_digest == digest);
     if !valid {
         return Err(engine("账户绑定或测试凭证已变化；请重新测试"));
     }
@@ -1362,7 +1361,6 @@ fn revalidate_connectivity_proof(
     proof_id: &str,
     request_id: &str,
     model_id: &str,
-    provider_id: &str,
     base: &str,
     binding: &codex_usb_license::UsbAccountBinding,
     api_key: &str,
@@ -1372,7 +1370,7 @@ fn revalidate_connectivity_proof(
         proof_id,
         request_id,
         model_id,
-        provider_id,
+        TARGET_PROVIDER_ID,
         base,
         binding,
         api_key,
@@ -1925,7 +1923,6 @@ mod tests {
             &matching_proof,
             "add-run-revalidate",
             "vendor/model-latest",
-            TARGET_PROVIDER_ID,
             base,
             &binding,
             api_key,
@@ -1956,7 +1953,6 @@ mod tests {
                 &changed_proof,
                 "add-run-revalidate",
                 "vendor/model-latest",
-                TARGET_PROVIDER_ID,
                 base,
                 &binding,
                 api_key,
@@ -2035,7 +2031,6 @@ mod tests {
         assert!(!mock_add_commit_boundary(
             &active,
             &proof_id,
-            "vendor/model-latest",
             base,
             &binding,
             api_key,
@@ -2151,7 +2146,6 @@ mod tests {
             let committed = mock_add_commit_boundary(
                 &active,
                 &add_proof,
-                "vendor/model-latest",
                 base,
                 &add_binding,
                 api_key,
@@ -2225,7 +2219,6 @@ mod tests {
             let committed = mock_add_commit_boundary(
                 &active,
                 &add_proof,
-                "vendor/model-latest",
                 base,
                 &add_binding,
                 api_key,

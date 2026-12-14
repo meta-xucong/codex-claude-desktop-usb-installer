@@ -80,7 +80,7 @@ fn extract_and_place(
             .enclosed_name()
             .and_then(|p| safe_entry_path(p.to_string_lossy().as_ref()))
         else {
-            return Err(err(format!("主题包含非法路径条目: {}", entry.name())));
+            return Err(err(format!("主题包含非法路径条目: {}", String::from_utf8_lossy(entry.name_raw()))));
         };
         if entry.is_dir() {
             std::fs::create_dir_all(staging.join(&relative))

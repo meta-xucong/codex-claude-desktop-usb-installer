@@ -1860,7 +1860,8 @@ fn parse_archive(
         {
             return Err(invalid("ZIP 不得含符号链接"));
         }
-        let normalized = normalize_zip_path(file.name(), file.is_dir())?;
+        let name = file.name().map_err(|e| invalid(format!("ZIP 条目名无效: {e}")))?;
+        let normalized = normalize_zip_path(&name, file.is_dir())?;
         let root = normalized.split('/').next().unwrap_or_default().to_string();
         if prefix.is_none() {
             prefix = Some(root.clone());
@@ -5107,10 +5108,7 @@ mod tests {
                     let mut stream = stream;
                     let mut request = Vec::new();
                     let mut chunk = [0u8; 1024];
-                    loop {
-                        let Ok(read) = stream.read(&mut chunk) else {
-                            break;
-                        };
+                    while let Ok(read) = stream.read(&mut chunk) {
                         if read == 0 {
                             break;
                         }

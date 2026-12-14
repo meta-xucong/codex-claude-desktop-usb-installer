@@ -389,7 +389,7 @@ fn picker_pairs() -> &'static std::collections::BTreeMap<String, String> {
 
 #[cfg(windows)]
 fn installed_picker(version: &str) -> Option<&'static str> {
-    if desktop_version(version).is_none() { return None; }
+    desktop_version(version)?;
     let programs = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"))?;
     let receipt = Path::new(&programs).join("CodexUsbClaudeDesktop").join(version).join("release.json");
     let pair: serde_json::Value = serde_json::from_reader(std::fs::File::open(receipt).ok()?).ok()?;

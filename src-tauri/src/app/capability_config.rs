@@ -1,7 +1,4 @@
-//! Restore only the capability boundary lost by the former Node-table updater.
-//! The existing capability renderer/merger consumes this marker before installation.
-use std::{fs, io, path::Path};
-
+//! Regression fixtures for the legacy Node-table updater boundary.
 const BEGIN: &str = "# BEGIN CODEX-STARTER-KIT MANAGED CONFIG v1";
 const END: &str = "# END CODEX-STARTER-KIT MANAGED CONFIG v1";
 
@@ -83,58 +80,6 @@ fn restore_from_backups(current: &str, backups: &[String]) -> Result<Option<Stri
         return Err("能力包边界恢复未通过配置值保留检查；现有配置未覆盖。");
     }
     Ok(Some(restored))
-}
-
-pub(crate) fn restore_for_install(home: &Path) -> Result<bool, String> {
-    let path = home.join("config.toml");
-    let current = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
-        Err(error) => return Err(format!("无法读取能力包配置：{error}")),
-    };
-    let normalized = current.replace("\r\n", "\n");
-    if !marker_offsets(&normalized, BEGIN).is_empty() || marker_offsets(&normalized, END).len() != 1
-    {
-        return Ok(false);
-    }
-    let backup_root = home.join("codex-agent-kit/backups");
-    let mut backups = Vec::new();
-    for entry in
-        fs::read_dir(backup_root).map_err(|error| format!("无法读取能力包配置备份目录：{error}"))?
-    {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        if name.starts_with("config.toml.")
-            && name.ends_with(".bak")
-            && entry
-                .file_type()
-                .map_err(|error| error.to_string())?
-                .is_file()
-        {
-            backups.push(fs::read_to_string(entry.path()).map_err(|error| error.to_string())?);
-        }
-    }
-    let Some(restored) = restore_from_backups(&current, &backups).map_err(str::to_owned)? else {
-        return Ok(false);
-    };
-    // Preserve the original configuration using the installer's existing backup directory.
-    let backup = home.join("codex-agent-kit/backups/config.toml.before-managed-begin-recovery.bak");
-    fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&backup)
-        .and_then(|mut file| {
-            use std::io::Write;
-            file.write_all(current.as_bytes())
-        })
-        .map_err(|error| format!("无法保存边界恢复前的配置备份：{error}"))?;
-    if fs::read_to_string(&path).map_err(|error| error.to_string())? != current {
-        return Err("恢复期间配置被其他进程更新；现有配置未覆盖。".into());
-    }
-    crate::app::atomic_file::write_atomic_preserving_backup(&path, restored.as_bytes())
-        .map_err(|error| format!("无法恢复能力包配置边界：{error}"))?;
-    Ok(true)
 }
 
 #[cfg(test)]
